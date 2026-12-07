@@ -318,7 +318,7 @@ unsafe fn create_edit(state: &AppState) -> HWND {
     );
     let _ = SetWindowTheme(hwnd, to_wide("DarkMode_Explorer").as_ptr(), null());
     DragAcceptFiles(hwnd, 1);
-    let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, edit_subclass_proc as isize);
+    let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, orig);
     SendMessageW(hwnd, EM_SETLIMITTEXT, 0, 0);
     SendMessageW(hwnd, WM_SETFONT, state.edit_font as WPARAM, 1);
@@ -521,6 +521,19 @@ unsafe fn open_file_dialog(state: &mut AppState) {
     open_path(state, path);
 }
 
+fn normalize_to_crlf(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 64);
+    let mut prev_cr = false;
+    for ch in s.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
 unsafe fn open_path(state: &mut AppState, path: PathBuf) {
     if let Some(idx) = state.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
         switch_tab(state, idx);
@@ -528,7 +541,8 @@ unsafe fn open_path(state: &mut AppState, path: PathBuf) {
     }
 
     match fs::read_to_string(&path) {
-        Ok(content) => {
+        Ok(raw_content) => {
+            let content = normalize_to_crlf(&raw_content);
             let reuse_empty = state.tabs.len() == 1
                 && state.tabs[0].path.is_none()
                 && !state.tabs[0].dirty
