@@ -8,14 +8,18 @@ use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, HBRUSH, HDC, HFONT, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDeviceCaps, GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle, RoundRect,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBRUSH, HDC,
+    HFONT, HORZRES, LOGPIXELSX, LOGPIXELSY, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT, VERTRES,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
@@ -23,8 +27,9 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, REG_SZ,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, PrintDlgW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW, PD_NOPAGENUMS, PD_NOSELECTION,
+    PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW,
 };
 use windows_sys::Win32::UI::Controls::{
     EM_GETMODIFY, EM_GETSEL, EM_SETLIMITTEXT, EM_SETMODIFY, EM_SETSEL, MARGINS,
@@ -43,13 +48,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx,
     GetClientRect, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    MoveWindow, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     CW_USEDEFAULT, DI_NORMAL, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
     GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDCANCEL, IDYES, LWA_ALPHA, MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED,
+    IDC_ARROW, IDC_SIZEWE, IDCANCEL, IDYES, LWA_ALPHA, MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, SW_HIDE, SW_MAXIMIZE,
     SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT,
@@ -71,6 +76,24 @@ extern "system" {
         psz_sub_app_name: *const u16,
         psz_sub_id_list: *const u16,
     ) -> i32;
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct DOCINFOW {
+    cbSize: i32,
+    lpszDocName: *const u16,
+    lpszOutput: *const u16,
+    lpszDatatype: *const u16,
+    fwType: u32,
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn StartDocW(hdc: HDC, lpdi: *const DOCINFOW) -> i32;
+    fn EndDoc(hdc: HDC) -> i32;
+    fn StartPage(hdc: HDC) -> i32;
+    fn EndPage(hdc: HDC) -> i32;
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -109,6 +132,7 @@ const CMD_SAVE: usize = 3003;
 const CMD_SAVE_AS: usize = 3004;
 const CMD_CLOSE_TAB: usize = 3005;
 const CMD_EXIT: usize = 3006;
+const CMD_PRINT: usize = 3007;
 
 const CMD_UNDO: usize = 3101;
 const CMD_CUT: usize = 3102;
@@ -659,37 +683,186 @@ fn normalize_to_crlf(s: &str) -> String {
     out
 }
 
+fn decode_text_bytes(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.to_string());
+    }
+    if bytes.iter().take(4096).any(|&b| b == 0) {
+        return Err("Binary files cannot be opened as plain text.");
+    }
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
 unsafe fn open_path(state: &mut AppState, path: PathBuf) {
     if let Some(idx) = state.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
         switch_tab(state, idx);
         return;
     }
 
-    match fs::read_to_string(&path) {
-        Ok(raw_content) => {
-            record_recent(state, &path);
-            let content = normalize_to_crlf(&raw_content);
-            let reuse_empty = state.tabs.len() == 1
-                && state.tabs[0].path.is_none()
-                && !state.tabs[0].dirty
-                && GetWindowTextLengthW(state.tabs[0].edit) == 0;
+    match fs::read(&path) {
+        Ok(bytes) => match decode_text_bytes(&bytes) {
+            Ok(raw_content) => {
+                record_recent(state, &path);
+                let content = normalize_to_crlf(&raw_content);
+                let reuse_empty = state.tabs.len() == 1
+                    && state.tabs[0].path.is_none()
+                    && !state.tabs[0].dirty
+                    && GetWindowTextLengthW(state.tabs[0].edit) == 0;
 
-            if reuse_empty {
-                let wide = to_wide(&content);
-                SetWindowTextW(state.tabs[0].edit, wide.as_ptr());
-                SendMessageW(state.tabs[0].edit, EM_SETMODIFY, 0, 0);
-                state.tabs[0].path = Some(path);
-                state.tabs[0].dirty = false;
-                InvalidateRect(state.hwnd_main, null(), 0);
-            } else {
-                add_tab(state, Some(path), Some(&content));
+                if reuse_empty {
+                    let wide = to_wide(&content);
+                    SetWindowTextW(state.tabs[0].edit, wide.as_ptr());
+                    SendMessageW(state.tabs[0].edit, EM_SETMODIFY, 0, 0);
+                    state.tabs[0].path = Some(path);
+                    state.tabs[0].dirty = false;
+                    InvalidateRect(state.hwnd_main, null(), 0);
+                } else {
+                    add_tab(state, Some(path), Some(&content));
+                }
             }
-        }
+            Err(reason) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
+                let msg = to_wide(&format!("Could not open {name}:\n{reason}"));
+                let title = to_wide("Slate");
+                MessageBoxW(state.hwnd_main, msg.as_ptr(), title.as_ptr(), 0x30);
+            }
+        },
         Err(err) => {
             let msg = to_wide(&format!("Could not open file:\n{err}"));
             let title = to_wide("Slate");
             MessageBoxW(state.hwnd_main, msg.as_ptr(), title.as_ptr(), 0x10);
         }
+    }
+}
+
+unsafe fn print_active_tab(state: &AppState) {
+    let Some(tab) = state.tabs.get(state.active) else {
+        return;
+    };
+    let text = read_edit_text(tab.edit);
+    let doc_name = to_wide(&tab.title().trim_start_matches("• ").to_string());
+
+    let mut pd: PRINTDLGW = zeroed();
+    pd.lStructSize = size_of::<PRINTDLGW>() as u32;
+    pd.hwndOwner = state.hwnd_main;
+    pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE;
+    pd.nCopies = 1;
+
+    if PrintDlgW(&mut pd) == 0 {
+        if !pd.hDevMode.is_null() {
+            GlobalFree(pd.hDevMode);
+        }
+        if !pd.hDevNames.is_null() {
+            GlobalFree(pd.hDevNames);
+        }
+        return;
+    }
+
+    let hdc = pd.hDC;
+    if !hdc.is_null() {
+        let dpi_x = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(72);
+        let dpi_y = GetDeviceCaps(hdc, LOGPIXELSY as i32).max(72);
+        let page_w = GetDeviceCaps(hdc, HORZRES as i32).max(100);
+        let page_h = GetDeviceCaps(hdc, VERTRES as i32).max(100);
+        let mx = (dpi_x * 3) / 4;
+        let my = (dpi_y * 3) / 4;
+        let print_w = (page_w - mx * 2).max(100);
+        let print_bottom = (page_h - my).max(my + 100);
+
+        let font_h = (10 * dpi_y + 36) / 72;
+        let font = make_font("Consolas", font_h, 400);
+        let old_font = SelectObject(hdc, font as _);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, 0x0000_0000);
+
+        let mut di: DOCINFOW = zeroed();
+        di.cbSize = size_of::<DOCINFOW>() as i32;
+        di.lpszDocName = doc_name.as_ptr();
+
+        if StartDocW(hdc, &di) > 0 {
+            let mut y = my;
+            let mut page_open = StartPage(hdc) > 0;
+            let flags = DT_LEFT | DT_WORDBREAK | DT_EXPANDTABS | DT_NOPREFIX;
+
+            let mut blank = [b' ' as u16];
+            let mut blank_rc = RECT { left: mx, top: 0, right: mx + print_w, bottom: 0 };
+            let line_step = DrawTextW(hdc, blank.as_mut_ptr(), 1, &mut blank_rc, flags | DT_CALCRECT)
+                .max(font_h);
+
+            for line in text.split('\n') {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() {
+                    if y + line_step > print_bottom && page_open {
+                        EndPage(hdc);
+                        page_open = StartPage(hdc) > 0;
+                        y = my;
+                    }
+                    y += line_step;
+                    continue;
+                }
+
+                let mut wide: Vec<u16> = line.encode_utf16().collect();
+                let mut calc = RECT { left: mx, top: 0, right: mx + print_w, bottom: 0 };
+                let h = DrawTextW(
+                    hdc,
+                    wide.as_mut_ptr(),
+                    wide.len() as i32,
+                    &mut calc,
+                    flags | DT_CALCRECT,
+                )
+                .max(line_step);
+
+                if y + h > print_bottom && y > my && page_open {
+                    EndPage(hdc);
+                    page_open = StartPage(hdc) > 0;
+                    y = my;
+                }
+
+                if page_open {
+                    let mut draw_rc = RECT {
+                        left: mx,
+                        top: y,
+                        right: mx + print_w,
+                        bottom: y + h,
+                    };
+                    DrawTextW(hdc, wide.as_mut_ptr(), wide.len() as i32, &mut draw_rc, flags);
+                }
+                y += h;
+            }
+
+            if page_open {
+                EndPage(hdc);
+            }
+            EndDoc(hdc);
+        }
+
+        SelectObject(hdc, old_font);
+        DeleteObject(font as _);
+        DeleteDC(hdc);
+    }
+
+    if !pd.hDevMode.is_null() {
+        GlobalFree(pd.hDevMode);
+    }
+    if !pd.hDevNames.is_null() {
+        GlobalFree(pd.hDevNames);
     }
 }
 
@@ -908,6 +1081,8 @@ unsafe fn show_popup_menu(state: &mut AppState, kind: HitZone) {
 
             AppendMenuW(menu, MF_STRING, CMD_SAVE, to_wide("Save\tCtrl+S").as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_SAVE_AS, to_wide("Save as...\tCtrl+Shift+S").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CMD_PRINT, to_wide("Print...\tCtrl+P").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_CLOSE_TAB, to_wide("Close tab\tCtrl+W").as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_EXIT, to_wide("Exit").as_ptr());
@@ -1582,23 +1757,23 @@ unsafe extern "system" fn wnd_proc(
                         state.drag_moved = true;
                     }
                     if state.drag_moved && cur_idx < state.tab_rects.len() {
-                        let mut target = None;
-                        if cur_idx > 0 {
-                            let prev_rc = &state.tab_rects[cur_idx - 1].0;
-                            let mid = (prev_rc.left + prev_rc.right) / 2;
-                            if x < mid {
-                                target = Some(cur_idx - 1);
-                            }
-                        }
-                        if target.is_none() && cur_idx + 1 < state.tab_rects.len() {
-                            let next_rc = &state.tab_rects[cur_idx + 1].0;
-                            let mid = (next_rc.left + next_rc.right) / 2;
-                            if x > mid {
-                                target = Some(cur_idx + 1);
-                            }
-                        }
+                        SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+                        let target = state
+                            .tab_rects
+                            .iter()
+                            .enumerate()
+                            .find_map(|(j, (trc, _))| {
+                                if j < cur_idx && x < (trc.left + trc.right) / 2 {
+                                    Some(j)
+                                } else if j > cur_idx && x > (trc.left + trc.right) / 2 {
+                                    Some(j)
+                                } else {
+                                    None
+                                }
+                            });
                         if let Some(new_idx) = target {
-                            state.tabs.swap(cur_idx, new_idx);
+                            let tab = state.tabs.remove(cur_idx);
+                            state.tabs.insert(new_idx, tab);
                             state.active = new_idx;
                             state.dragging_tab = Some(new_idx);
                             state.drag_start_x = x;
@@ -1778,6 +1953,7 @@ unsafe extern "system" fn wnd_proc(
                     let active = state.active;
                     save_tab(state, active, true);
                 }
+                CMD_PRINT => print_active_tab(state),
                 CMD_CLOSE_TAB => {
                     let active = state.active;
                     confirm_and_close_tab(state, active);
@@ -1848,6 +2024,7 @@ unsafe extern "system" fn wnd_proc(
             let hdrop = wparam as HDROP;
             let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0);
             with_app(|state| {
+                let mut opened = 0usize;
                 for i in 0..count {
                     let len = DragQueryFileW(hdrop, i, null_mut(), 0);
                     if len > 0 {
@@ -1856,6 +2033,24 @@ unsafe extern "system" fn wnd_proc(
                         let path = PathBuf::from(String::from_utf16_lossy(&buf[..copied as usize]));
                         if path.is_file() {
                             open_path(state, path);
+                            opened += 1;
+                        } else if path.is_dir() {
+                            if let Ok(entries) = fs::read_dir(&path) {
+                                for entry in entries.flatten() {
+                                    if opened >= 12 {
+                                        break;
+                                    }
+                                    let sub = entry.path();
+                                    if sub.is_file() {
+                                        if let Ok(bytes) = fs::read(&sub) {
+                                            if decode_text_bytes(&bytes).is_ok() {
+                                                open_path(state, sub);
+                                                opened += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1953,6 +2148,10 @@ unsafe fn handle_hotkey(msg: &MSG) -> bool {
         }
         0x4F => {
             open_file_dialog(state);
+            true
+        }
+        0x50 => {
+            print_active_tab(state);
             true
         }
         0x53 => {
