@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -15,18 +17,60 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binary
+      - name: Build Windows release binary
         run: cargo build --release --locked
-      - name: Package portable folder
+      - name: Package Windows portable folder
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "Slate-Portable" | Out-Null
           Copy-Item "target\release\slate.exe" "Slate-Portable\slate.exe"
           Copy-Item "README.md" "Slate-Portable\README.md"
           Compress-Archive -Path "Slate-Portable" -DestinationPath "Slate-Portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            target/release/slate.exe
+            Slate-Portable.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK3 development headers
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
+      - name: Build Linux release binary
+        run: cargo build --release --locked
+      - name: Package Linux portable archive
+        run: |
+          cp target/release/slate slate-linux-x86_64
+          mkdir -p Slate-Portable-Linux
+          cp target/release/slate Slate-Portable-Linux/slate
+          cp README.md Slate-Portable-Linux/README.md
+          cp assets/slate-logo.png Slate-Portable-Linux/slate.png
+          tar -czf Slate-Portable-Linux.tar.gz Slate-Portable-Linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            slate-linux-x86_64
+            Slate-Portable-Linux.tar.gz
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/release/slate.exe
-            Slate-Portable.zip
+            artifacts/slate.exe
+            artifacts/Slate-Portable.zip
+            artifacts/slate-linux-x86_64
+            artifacts/Slate-Portable-Linux.tar.gz
