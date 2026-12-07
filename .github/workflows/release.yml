@@ -22,6 +22,7 @@ jobs:
       - name: Package Windows portable folder
         shell: pwsh
         run: |
+          Copy-Item "target\release\slate.exe" "slate.exe" -Force
           New-Item -ItemType Directory -Force -Path "Slate-Portable" | Out-Null
           Copy-Item "target\release\slate.exe" "Slate-Portable\slate.exe"
           Copy-Item "README.md" "Slate-Portable\README.md"
@@ -30,7 +31,7 @@ jobs:
         with:
           name: windows-artifacts
           path: |
-            target/release/slate.exe
+            slate.exe
             Slate-Portable.zip
 
   build-linux:
@@ -69,6 +70,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             artifacts/slate.exe
             artifacts/Slate-Portable.zip
