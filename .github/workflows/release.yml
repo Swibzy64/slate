@@ -17,7 +17,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --release --locked
+      - name: Package portable folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "Slate-Portable" | Out-Null
+          Copy-Item "target\release\slate.exe" "Slate-Portable\slate.exe"
+          Copy-Item "README.md" "Slate-Portable\README.md"
+          Compress-Archive -Path "Slate-Portable" -DestinationPath "Slate-Portable.zip" -Force
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/slate.exe
+          files: |
+            target/release/slate.exe
+            Slate-Portable.zip
