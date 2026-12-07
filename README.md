@@ -28,7 +28,8 @@ Free, open source, and yours to run. Open `.txt` or code files in tabs, drag and
 ## Features
 
 - **Pure Win32 Rust** — built directly on `windows-sys` with zero GPU frameworks, zero Electron/WebView, and no runtime dependencies (~155 KB `.exe`, ~5 MB private RAM)
-- **Tabbed editing** — open multiple files side by side, drag tabs left/right to reorder, `+` / `×` tab controls, middle-click to close, and unsaved-change prompts
+- **Tabbed editing** — open multiple files side by side, drag tabs left/right to reorder, right-click tabs (Close, Close Others, Close to Right, Copy File Path, Open Containing Folder), `+` / `×` tab controls, middle-click to close, and unsaved-change prompts
+- **Accent color presets (`View → Accent`)** — switch between Mint, Amber, Ice Blue, Violet, Rose, and Monochrome (persisted in `slate_settings.txt` in portable mode)
 - **Recent files (`File → Recent`)** — quick access to your last 10 opened or saved files (stored right alongside `slate.exe` in portable mode)
 - **Open with Slate** — one-click toggle in `View → Open with Slate (Right-Click Menu)` to add/remove Slate from Windows Explorer's right-click menu (per-user, no admin required)
 - **Drag & drop anywhere** — drop `.txt`, code files, or entire folders directly onto the window (even over the editor area) to open them in tabs; handles UTF-8, UTF-8 BOM, UTF-16 LE/BE, ANSI, and `LF` → `CRLF` normalization

@@ -16,12 +16,16 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     GetDeviceCaps, GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle, RoundRect,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBRUSH, HDC,
-    HFONT, HORZRES, LOGPIXELSX, LOGPIXELSY, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT, VERTRES,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, SetViewportOrgEx, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_EXPANDTABS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    HBRUSH, HDC, HFONT, HORZRES, HPEN, LOGPIXELSX, LOGPIXELSY, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT, VERTRES,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, REG_SZ,
@@ -42,27 +46,29 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx,
-    GetClientRect, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, DI_NORMAL, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
-    GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_SIZEWE, IDCANCEL, IDYES, LWA_ALPHA, MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SETICON,
-    WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL,
+    ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IDCANCEL, IDYES, LWA_ALPHA, MB_ICONQUESTION, MB_YESNOCANCEL,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN,
+    WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 use formats::{file_dialog_filter_utf16, format_display_name, to_wide};
@@ -105,9 +111,17 @@ const COL_EDITOR: u32 = rgb(28, 30, 36);
 const COL_HOVER: u32 = rgb(40, 43, 52);
 const COL_CLOSE_HOVER: u32 = rgb(196, 43, 28);
 const COL_BORDER: u32 = rgb(46, 50, 61);
-const COL_ACCENT: u32 = rgb(52, 211, 153);
 const COL_TEXT: u32 = rgb(236, 238, 242);
 const COL_MUTED: u32 = rgb(147, 153, 168);
+
+const ACCENTS: &[(&str, u32)] = &[
+    ("Mint", rgb(52, 211, 153)),
+    ("Amber", rgb(245, 158, 11)),
+    ("Ice Blue", rgb(56, 189, 248)),
+    ("Violet", rgb(167, 139, 250)),
+    ("Rose", rgb(251, 113, 133)),
+    ("Monochrome", rgb(236, 238, 242)),
+];
 
 const TAB_BAR_H: i32 = 34;
 const MENU_BAR_H: i32 = 28;
@@ -154,6 +168,15 @@ const CMD_CONTEXT_MENU: usize = 3207;
 const CMD_CLEAR_RECENT: usize = 3300;
 const CMD_RECENT_BASE: usize = 3301;
 const MAX_RECENT: usize = 10;
+
+const CMD_TAB_CLOSE: usize = 3401;
+const CMD_TAB_CLOSE_OTHERS: usize = 3402;
+const CMD_TAB_CLOSE_RIGHT: usize = 3403;
+const CMD_TAB_COPY_PATH: usize = 3404;
+const CMD_TAB_OPEN_FOLDER: usize = 3405;
+
+const CMD_ACCENT_BASE: usize = 3500;
+
 const MF_POPUP: u32 = 0x0000_0010;
 const MF_GRAYED: u32 = 0x0000_0001;
 
@@ -206,12 +229,20 @@ struct AppState {
     edit_font: HFONT,
     brush_bar: HBRUSH,
     brush_editor: HBRUSH,
+    brush_hover: HBRUSH,
+    brush_close_hover: HBRUSH,
+    brush_accent: HBRUSH,
+    pen_border: HPEN,
+    pen_hover: HPEN,
+    pen_editor: HPEN,
+    accent_idx: usize,
     edit_font_size: i32,
     alpha: u8,
     word_wrap: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_untitled: usize,
+    next_edit_id: usize,
     hover: HitZone,
     tracking_mouse: bool,
     tab_rects: Vec<(RECT, RECT)>,
@@ -221,9 +252,13 @@ struct AppState {
     dragging_tab: Option<usize>,
     drag_start_x: i32,
     drag_moved: bool,
+    context_tab_idx: usize,
 }
 
 impl AppState {
+    fn accent_col(&self) -> u32 {
+        ACCENTS.get(self.accent_idx).map(|a| a.1).unwrap_or(ACCENTS[0].1)
+    }
     fn s(&self, px: i32) -> i32 {
         (px * self.dpi + 48) / 96
     }
@@ -330,7 +365,7 @@ unsafe extern "system" fn edit_subclass_proc(
     }
 }
 
-unsafe fn create_edit(state: &AppState) -> HWND {
+unsafe fn create_edit(state: &mut AppState) -> HWND {
     let class = to_wide("EDIT");
     let empty = to_wide("");
     let mut style = WS_CHILD
@@ -342,6 +377,8 @@ unsafe fn create_edit(state: &AppState) -> HWND {
     if !state.word_wrap {
         style |= 0x00100000; // WS_HSCROLL
     }
+    let id = state.next_edit_id;
+    state.next_edit_id += 1;
     let hwnd = CreateWindowExW(
         0,
         class.as_ptr(),
@@ -352,7 +389,7 @@ unsafe fn create_edit(state: &AppState) -> HWND {
         400,
         400,
         state.hwnd_main,
-        (ID_EDIT_BASE + state.tabs.len()) as HMENU,
+        id as HMENU,
         state.hinstance,
         null(),
     );
@@ -403,14 +440,12 @@ unsafe fn recompute_tab_rects(state: &mut AppState, win_w: i32) {
     let cap_w = state.cap_w();
     let max_tabs_right = (win_w - cap_w * 3 - state.s(38)).max(state.s(120));
     let count = state.tabs.len().max(1) as i32;
-    let available = (max_tabs_right - state.s(10)).max(state.s(80));
-    let tab_w = (available / count).clamp(state.s(54), state.s(210));
+    let gap = state.s(3);
+    let available = (max_tabs_right - state.s(10) - gap * (count - 1)).max(state.s(60));
+    let tab_w = (available / count).clamp(state.s(36), state.s(210));
 
     let mut x = state.s(8);
     for _ in 0..state.tabs.len() {
-        if x + tab_w > max_tabs_right {
-            break;
-        }
         let tab_rc = RECT {
             left: x,
             top: state.s(4),
@@ -418,13 +453,13 @@ unsafe fn recompute_tab_rects(state: &mut AppState, win_w: i32) {
             bottom: tab_h,
         };
         let close_rc = RECT {
-            left: tab_rc.right - state.s(24),
+            left: tab_rc.right - state.s(22).min(tab_w / 2),
             top: state.s(9),
-            right: tab_rc.right - state.s(6),
+            right: tab_rc.right - state.s(5),
             bottom: tab_h - state.s(5),
         };
         state.tab_rects.push((tab_rc, close_rc));
-        x += tab_w + state.s(3);
+        x += tab_w + gap;
     }
 
     state.new_tab_rect = RECT {
@@ -484,21 +519,138 @@ unsafe fn read_edit_text(edit: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied as usize])
 }
 
-fn portable_recent_path() -> Option<PathBuf> {
+fn portable_file_path(filename: &str) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("slate_recent.txt")))
+        .and_then(|p| p.parent().map(|d| d.join(filename)))
 }
 
-fn appdata_recent_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Slate").join("recent.txt"))
+fn appdata_file_path(filename: &str) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Slate").join(filename))
+}
+
+fn read_config_text(portable_name: &str, appdata_name: &str) -> Option<String> {
+    portable_file_path(portable_name)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .or_else(|| appdata_file_path(appdata_name).and_then(|p| fs::read_to_string(p).ok()))
+}
+
+fn write_config_text(portable_name: &str, appdata_name: &str, body: &str) {
+    if let Some(p) = portable_file_path(portable_name) {
+        if fs::write(&p, body).is_ok() {
+            return;
+        }
+    }
+    if let Some(p) = appdata_file_path(appdata_name) {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, body);
+    }
+}
+
+fn load_accent_idx() -> usize {
+    read_config_text("slate_settings.txt", "settings.txt")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&idx| idx < ACCENTS.len())
+        .unwrap_or(0)
+}
+
+fn save_accent_idx(idx: usize) {
+    write_config_text("slate_settings.txt", "settings.txt", &idx.to_string());
+}
+
+unsafe fn set_accent(state: &mut AppState, idx: usize) {
+    if idx >= ACCENTS.len() {
+        return;
+    }
+    state.accent_idx = idx;
+    let old = state.brush_accent;
+    state.brush_accent = CreateSolidBrush(ACCENTS[idx].1);
+    if !old.is_null() {
+        DeleteObject(old as _);
+    }
+    save_accent_idx(idx);
+    let mut rc: RECT = zeroed();
+    GetClientRect(state.hwnd_main, &mut rc);
+    let top_rc = RECT {
+        left: 0,
+        top: 0,
+        right: rc.right,
+        bottom: state.top_h(),
+    };
+    InvalidateRect(state.hwnd_main, &top_rc, 0);
+}
+
+unsafe fn copy_str_to_clipboard(hwnd: HWND, text: &str) {
+    let wide = to_wide(text);
+    let bytes = wide.len() * 2;
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if hmem.is_null() {
+        return;
+    }
+    let dst = GlobalLock(hmem) as *mut u16;
+    if dst.is_null() {
+        GlobalFree(hmem);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+    GlobalUnlock(hmem);
+    if windows_sys::Win32::System::DataExchange::OpenClipboard(hwnd) != 0 {
+        EmptyClipboard();
+        if SetClipboardData(13 /* CF_UNICODETEXT */, hmem).is_null() {
+            GlobalFree(hmem);
+        }
+        CloseClipboard();
+    } else {
+        GlobalFree(hmem);
+    }
+}
+
+unsafe fn open_containing_folder(hwnd: HWND, path: &std::path::Path) {
+    let args = to_wide(&format!("/select,\"{}\"", path.display()));
+    let op = to_wide("open");
+    let exe = to_wide("explorer.exe");
+    ShellExecuteW(hwnd, op.as_ptr(), exe.as_ptr(), args.as_ptr(), null(), SW_SHOW);
+}
+
+unsafe fn show_tab_context_menu(state: &mut AppState, idx: usize) {
+    if idx >= state.tabs.len() {
+        return;
+    }
+    state.context_tab_idx = idx;
+    let menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, CMD_TAB_CLOSE, to_wide("Close\tCtrl+W").as_ptr());
+
+    let others_flag = MF_STRING | if state.tabs.len() <= 1 { MF_GRAYED } else { 0 };
+    AppendMenuW(menu, others_flag, CMD_TAB_CLOSE_OTHERS, to_wide("Close others").as_ptr());
+
+    let right_flag = MF_STRING | if idx + 1 >= state.tabs.len() { MF_GRAYED } else { 0 };
+    AppendMenuW(
+        menu,
+        right_flag,
+        CMD_TAB_CLOSE_RIGHT,
+        to_wide("Close tabs to the right").as_ptr(),
+    );
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let path_flag = MF_STRING | if state.tabs[idx].path.is_none() { MF_GRAYED } else { 0 };
+    AppendMenuW(menu, path_flag, CMD_TAB_COPY_PATH, to_wide("Copy file path").as_ptr());
+    AppendMenuW(
+        menu,
+        path_flag,
+        CMD_TAB_OPEN_FOLDER,
+        to_wide("Open containing folder").as_ptr(),
+    );
+
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, state.hwnd_main, null());
+    DestroyMenu(menu);
 }
 
 fn load_recent_files() -> Vec<PathBuf> {
-    let text = portable_recent_path()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .or_else(|| appdata_recent_path().and_then(|p| fs::read_to_string(p).ok()));
-    let Some(text) = text else {
+    let Some(text) = read_config_text("slate_recent.txt", "recent.txt") else {
         return Vec::new();
     };
     text.lines()
@@ -516,17 +668,7 @@ fn save_recent_files(list: &[PathBuf]) {
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("\n");
-    if let Some(p) = portable_recent_path() {
-        if fs::write(&p, &body).is_ok() {
-            return;
-        }
-    }
-    if let Some(p) = appdata_recent_path() {
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(p, body);
-    }
+    write_config_text("slate_recent.txt", "recent.txt", &body);
 }
 
 fn record_recent(state: &mut AppState, path: &std::path::Path) {
@@ -1107,6 +1249,13 @@ unsafe fn show_popup_menu(state: &mut AppState, kind: HitZone) {
             AppendMenuW(menu, MF_STRING, CMD_ALPHA_UP, to_wide("More opaque\tAlt+Up").as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_ALPHA_DOWN, to_wide("More transparent\tAlt+Down").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let accent_menu = CreatePopupMenu();
+            for (i, (name, _)) in ACCENTS.iter().enumerate() {
+                let flag = MF_STRING | if i == state.accent_idx { MF_CHECKED } else { MF_UNCHECKED };
+                AppendMenuW(accent_menu, flag, CMD_ACCENT_BASE + i, to_wide(name).as_ptr());
+            }
+            AppendMenuW(menu, MF_POPUP, accent_menu as usize, to_wide("Accent").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let wrap_flag = MF_STRING | if state.word_wrap { MF_CHECKED } else { MF_UNCHECKED };
             AppendMenuW(menu, wrap_flag, CMD_WORD_WRAP, to_wide("Word wrap").as_ptr());
             let ctx_flag = MF_STRING
@@ -1223,8 +1372,7 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
     }
 
     // Subtle divider lines
-    let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-    let old_pen = SelectObject(hdc, pen as _);
+    let old_pen = SelectObject(hdc, state.pen_border as _);
     if paint_top {
         MoveToEx(hdc, 0, top_h - 1, null_mut());
         LineTo(hdc, w, top_h - 1);
@@ -1234,9 +1382,12 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
         LineTo(hdc, w, h - status_h);
     }
     SelectObject(hdc, old_pen);
-    DeleteObject(pen as _);
 
     if paint_top {
+        let stroke = (state.dpi / 96).max(1);
+        let pen_muted = CreatePen(PS_SOLID, stroke, COL_MUTED);
+        let pen_text = CreatePen(PS_SOLID, stroke, COL_TEXT);
+
         // Tabs
         for (i, (tab_rc, close_rc)) in state.tab_rects.iter().enumerate() {
             if i >= state.tabs.len() {
@@ -1246,9 +1397,11 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
             let is_hover = state.hover == HitZone::Tab(i) || state.hover == HitZone::TabClose(i);
 
             if is_active || is_hover {
-                let fill = if is_active { COL_EDITOR } else { COL_HOVER };
-                let br = CreateSolidBrush(fill);
-                let pn = CreatePen(PS_SOLID, 1, fill);
+                let (br, pn) = if is_active {
+                    (state.brush_editor, state.pen_editor)
+                } else {
+                    (state.brush_hover, state.pen_hover)
+                };
                 let op = SelectObject(hdc, pn as _);
                 let ob = SelectObject(hdc, br as _);
                 let rad = state.s(8);
@@ -1263,8 +1416,6 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
                 );
                 SelectObject(hdc, op);
                 SelectObject(hdc, ob);
-                DeleteObject(br as _);
-                DeleteObject(pn as _);
 
                 if is_active {
                     let accent_rc = RECT {
@@ -1273,9 +1424,7 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
                         right: tab_rc.right - state.s(10),
                         bottom: tab_rc.top + state.s(2).max(2),
                     };
-                    let abr = CreateSolidBrush(COL_ACCENT);
-                    FillRect(hdc, &accent_rc, abr);
-                    DeleteObject(abr as _);
+                    FillRect(hdc, &accent_rc, state.brush_accent);
                 }
             }
 
@@ -1317,44 +1466,34 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
 
             if is_active || is_hover {
                 if state.hover == HitZone::TabClose(i) {
-                    let hbr = CreateSolidBrush(COL_HOVER);
-                    FillRect(hdc, close_rc, hbr);
-                    DeleteObject(hbr as _);
+                    FillRect(hdc, close_rc, state.brush_hover);
                 }
                 let cx = (close_rc.left + close_rc.right) / 2;
                 let cy = (close_rc.top + close_rc.bottom) / 2;
                 let r = state.s(3);
-                let stroke = (state.dpi / 96).max(1);
-                let pen = CreatePen(PS_SOLID, stroke, COL_MUTED);
-                let old = SelectObject(hdc, pen as _);
+                let old = SelectObject(hdc, pen_muted as _);
                 MoveToEx(hdc, cx - r, cy - r, null_mut());
                 LineTo(hdc, cx + r + 1, cy + r + 1);
                 MoveToEx(hdc, cx + r, cy - r, null_mut());
                 LineTo(hdc, cx - r - 1, cy + r + 1);
                 SelectObject(hdc, old);
-                DeleteObject(pen as _);
             }
         }
 
         // '+' New Tab button
         if state.hover == HitZone::NewTab {
-            let hbr = CreateSolidBrush(COL_HOVER);
-            FillRect(hdc, &state.new_tab_rect, hbr);
-            DeleteObject(hbr as _);
+            FillRect(hdc, &state.new_tab_rect, state.brush_hover);
         }
         {
             let cx = (state.new_tab_rect.left + state.new_tab_rect.right) / 2;
             let cy = (state.new_tab_rect.top + state.new_tab_rect.bottom) / 2;
             let r = state.s(5);
-            let stroke = (state.dpi / 96).max(1);
-            let pen = CreatePen(PS_SOLID, stroke, COL_MUTED);
-            let old = SelectObject(hdc, pen as _);
+            let old = SelectObject(hdc, pen_muted as _);
             MoveToEx(hdc, cx - r, cy, null_mut());
             LineTo(hdc, cx + r + 1, cy);
             MoveToEx(hdc, cx, cy - r, null_mut());
             LineTo(hdc, cx, cy + r + 1);
             SelectObject(hdc, old);
-            DeleteObject(pen as _);
         }
 
         // Window caption buttons
@@ -1364,7 +1503,6 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
             (HitZone::CapMax, w - cap_w * 2),
             (HitZone::CapClose, w - cap_w),
         ];
-        let stroke = (state.dpi / 96).max(1);
         let r = state.s(5);
         for (zone, left) in cap_btns {
             let brc = RECT {
@@ -1374,20 +1512,17 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
                 bottom: tab_h,
             };
             if state.hover == zone {
-                let col = if zone == HitZone::CapClose {
-                    COL_CLOSE_HOVER
+                let hbr = if zone == HitZone::CapClose {
+                    state.brush_close_hover
                 } else {
-                    COL_HOVER
+                    state.brush_hover
                 };
-                let hbr = CreateSolidBrush(col);
                 FillRect(hdc, &brc, hbr);
-                DeleteObject(hbr as _);
             }
 
             let cx = (brc.left + brc.right) / 2;
             let cy = (brc.top + brc.bottom) / 2;
-            let pen = CreatePen(PS_SOLID, stroke, COL_TEXT);
-            let old_pen = SelectObject(hdc, pen as _);
+            let old_pen = SelectObject(hdc, pen_text as _);
             let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32));
 
             match zone {
@@ -1399,11 +1534,13 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
                     if maximized {
                         let s2 = state.s(3);
                         Rectangle(hdc, cx - s2, cy - r, cx + r, cy + s2);
-                        let fill_col = if state.hover == zone { COL_HOVER } else { COL_BAR };
-                        let fbr = CreateSolidBrush(fill_col);
+                        let fbr = if state.hover == zone {
+                            state.brush_hover
+                        } else {
+                            state.brush_bar
+                        };
                         let front = RECT { left: cx - r, top: cy - s2, right: cx + s2, bottom: cy + r };
                         FillRect(hdc, &front, fbr);
-                        DeleteObject(fbr as _);
                         Rectangle(hdc, cx - r, cy - s2, cx + s2, cy + r);
                     } else {
                         Rectangle(hdc, cx - r, cy - r, cx + r, cy + r);
@@ -1420,7 +1557,6 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
 
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
-            DeleteObject(pen as _);
         }
 
         // Menu items: File  Edit  View
@@ -1431,9 +1567,7 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
             (HitZone::MenuView, r_view, "View"),
         ] {
             if state.hover == zone {
-                let hbr = CreateSolidBrush(COL_HOVER);
-                FillRect(hdc, &mrc, hbr);
-                DeleteObject(hbr as _);
+                FillRect(hdc, &mrc, state.brush_hover);
             }
             draw_text(hdc, label, &mrc, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -1441,23 +1575,22 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
         // Right-aligned quick 'Copy all' button
         let copy_rc = copy_all_rect(state, w);
         if state.hover == HitZone::CopyAll || state.copied_feedback {
-            let hbr = CreateSolidBrush(COL_HOVER);
-            let pn = CreatePen(PS_SOLID, 1, COL_HOVER);
-            let op = SelectObject(hdc, pn as _);
-            let ob = SelectObject(hdc, hbr as _);
+            let op = SelectObject(hdc, state.pen_hover as _);
+            let ob = SelectObject(hdc, state.brush_hover as _);
             let rad = state.s(6);
             RoundRect(hdc, copy_rc.left, copy_rc.top, copy_rc.right, copy_rc.bottom, rad, rad);
             SelectObject(hdc, op);
             SelectObject(hdc, ob);
-            DeleteObject(hbr as _);
-            DeleteObject(pn as _);
         }
         let (copy_label, copy_col) = if state.copied_feedback {
-            ("Copied!", COL_ACCENT)
+            ("Copied!", state.accent_col())
         } else {
             ("Copy all", COL_MUTED)
         };
         draw_text(hdc, copy_label, &copy_rc, copy_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        DeleteObject(pen_muted as _);
+        DeleteObject(pen_text as _);
     }
 
     if paint_status {
@@ -1509,10 +1642,19 @@ unsafe fn toggle_word_wrap(state: &mut AppState) {
         let old_edit = state.tabs[i].edit;
         let text = read_edit_text(old_edit);
         let dirty = state.tabs[i].dirty;
+        let mut sel_start: u32 = 0;
+        let mut sel_end: u32 = 0;
+        SendMessageW(
+            old_edit,
+            EM_GETSEL,
+            &mut sel_start as *mut u32 as WPARAM,
+            &mut sel_end as *mut u32 as LPARAM,
+        );
         let new_edit = create_edit(state);
         let wide = to_wide(&text);
         SetWindowTextW(new_edit, wide.as_ptr());
         SendMessageW(new_edit, EM_SETMODIFY, if dirty { 1 } else { 0 }, 0);
+        SendMessageW(new_edit, EM_SETSEL, sel_start as WPARAM, sel_end as LPARAM);
         DestroyWindow(old_edit);
         state.tabs[i].edit = new_edit;
     }
@@ -1552,8 +1694,15 @@ unsafe extern "system" fn wnd_proc(
             let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
             let ui_font = make_font("Segoe UI", (14 * dpi + 48) / 96, 400);
             let edit_font = make_font("Consolas", (15 * dpi + 48) / 96, 400);
+            let accent_idx = load_accent_idx();
             let brush_bar = CreateSolidBrush(COL_BAR);
             let brush_editor = CreateSolidBrush(COL_EDITOR);
+            let brush_hover = CreateSolidBrush(COL_HOVER);
+            let brush_close_hover = CreateSolidBrush(COL_CLOSE_HOVER);
+            let brush_accent = CreateSolidBrush(ACCENTS[accent_idx].1);
+            let pen_border = CreatePen(PS_SOLID, 1, COL_BORDER);
+            let pen_hover = CreatePen(PS_SOLID, 1, COL_HOVER);
+            let pen_editor = CreatePen(PS_SOLID, 1, COL_EDITOR);
 
             let mut state = AppState {
                 hinstance,
@@ -1564,12 +1713,20 @@ unsafe extern "system" fn wnd_proc(
                 edit_font,
                 brush_bar,
                 brush_editor,
+                brush_hover,
+                brush_close_hover,
+                brush_accent,
+                pen_border,
+                pen_hover,
+                pen_editor,
+                accent_idx,
                 edit_font_size: 15,
                 alpha: 255,
                 word_wrap: true,
                 tabs: Vec::new(),
                 active: 0,
                 next_untitled: 1,
+                next_edit_id: ID_EDIT_BASE,
                 hover: HitZone::None,
                 tracking_mouse: false,
                 tab_rects: Vec::new(),
@@ -1579,6 +1736,7 @@ unsafe extern "system" fn wnd_proc(
                 dragging_tab: None,
                 drag_start_x: 0,
                 drag_moved: false,
+                context_tab_idx: 0,
             };
 
             DragAcceptFiles(hwnd, 1);
@@ -1673,23 +1831,23 @@ unsafe extern "system" fn wnd_proc(
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             with_app(|state| {
-                let mut rc: RECT = zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let w = (rc.right - rc.left).max(1);
-                let h = (rc.bottom - rc.top).max(1);
+                let pw = (ps.rcPaint.right - ps.rcPaint.left).max(1);
+                let ph = (ps.rcPaint.bottom - ps.rcPaint.top).max(1);
                 let mem_dc = CreateCompatibleDC(hdc);
-                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                let bmp = CreateCompatibleBitmap(hdc, pw, ph);
                 let old_bmp = SelectObject(mem_dc, bmp as _);
+                SetViewportOrgEx(mem_dc, -ps.rcPaint.left, -ps.rcPaint.top, null_mut());
                 paint_window(mem_dc, state, &ps.rcPaint);
+                SetViewportOrgEx(mem_dc, 0, 0, null_mut());
                 BitBlt(
                     hdc,
                     ps.rcPaint.left,
                     ps.rcPaint.top,
-                    ps.rcPaint.right - ps.rcPaint.left,
-                    ps.rcPaint.bottom - ps.rcPaint.top,
+                    pw,
+                    ph,
                     mem_dc,
-                    ps.rcPaint.left,
-                    ps.rcPaint.top,
+                    0,
+                    0,
                     SRCCOPY,
                 );
                 SelectObject(mem_dc, old_bmp);
@@ -1854,7 +2012,11 @@ unsafe extern "system" fn wnd_proc(
                 GetClientRect(hwnd, &mut rc);
                 match hit_test_ui(state, x, y, rc.right - rc.left) {
                     HitZone::Tab(i) => {
-                        switch_tab(state, i);
+                        if i != state.active {
+                            switch_tab(state, i);
+                        } else if let Some(t) = state.tabs.get(i) {
+                            SetFocus(t.edit);
+                        }
                         state.dragging_tab = Some(i);
                         state.drag_start_x = x;
                         state.drag_moved = false;
@@ -1896,6 +2058,21 @@ unsafe extern "system" fn wnd_proc(
                     hit_test_ui(state, x, y, rc.right - rc.left)
                 {
                     confirm_and_close_tab(state, i);
+                }
+            });
+            0
+        }
+
+        WM_RBUTTONUP => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|state| {
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if let HitZone::Tab(i) | HitZone::TabClose(i) =
+                    hit_test_ui(state, x, y, rc.right - rc.left)
+                {
+                    show_tab_context_menu(state, i);
                 }
             });
             0
@@ -1997,6 +2174,52 @@ unsafe extern "system" fn wnd_proc(
                 CMD_ALPHA_DOWN => adjust_alpha(state, -15),
                 CMD_WORD_WRAP => toggle_word_wrap(state),
                 CMD_CONTEXT_MENU => toggle_context_menu(hwnd),
+                CMD_TAB_CLOSE => {
+                    let idx = state.context_tab_idx;
+                    confirm_and_close_tab(state, idx);
+                }
+                CMD_TAB_CLOSE_OTHERS => {
+                    let keep_idx = state.context_tab_idx;
+                    if keep_idx < state.tabs.len() {
+                        let keep_edit = state.tabs[keep_idx].edit;
+                        loop {
+                            let next_other = state.tabs.iter().position(|t| t.edit != keep_edit);
+                            let Some(idx) = next_other else { break; };
+                            if !confirm_and_close_tab(state, idx) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                CMD_TAB_CLOSE_RIGHT => {
+                    let anchor = state.context_tab_idx;
+                    while state.tabs.len() > anchor + 1 {
+                        if !confirm_and_close_tab(state, anchor + 1) {
+                            break;
+                        }
+                    }
+                }
+                CMD_TAB_COPY_PATH => {
+                    if let Some(path) = state
+                        .tabs
+                        .get(state.context_tab_idx)
+                        .and_then(|t| t.path.as_ref())
+                    {
+                        copy_str_to_clipboard(hwnd, &path.to_string_lossy());
+                    }
+                }
+                CMD_TAB_OPEN_FOLDER => {
+                    if let Some(path) = state
+                        .tabs
+                        .get(state.context_tab_idx)
+                        .and_then(|t| t.path.clone())
+                    {
+                        open_containing_folder(hwnd, &path);
+                    }
+                }
+                n if (CMD_ACCENT_BASE..CMD_ACCENT_BASE + ACCENTS.len()).contains(&n) => {
+                    set_accent(state, n - CMD_ACCENT_BASE);
+                }
                 CMD_CLEAR_RECENT => {
                     state.recent_files.clear();
                     save_recent_files(&state.recent_files);
@@ -2104,6 +2327,12 @@ unsafe extern "system" fn wnd_proc(
                 DeleteObject(state.edit_font);
                 DeleteObject(state.brush_bar);
                 DeleteObject(state.brush_editor);
+                DeleteObject(state.brush_hover);
+                DeleteObject(state.brush_close_hover);
+                DeleteObject(state.brush_accent);
+                DeleteObject(state.pen_border as _);
+                DeleteObject(state.pen_hover as _);
+                DeleteObject(state.pen_editor as _);
                 if state.app_icon != null_mut() {
                     DestroyIcon(state.app_icon);
                 }
