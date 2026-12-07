@@ -1,0 +1,1657 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod formats;
+
+use std::cell::Cell;
+use std::fs;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, HBRUSH, HDC, HFONT, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Controls::{
+    EM_GETMODIFY, EM_GETSEL, EM_SETLIMITTEXT, EM_SETMODIFY, EM_SETSEL, MARGINS,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
+    VK_SHIFT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
+    GetMessageW, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL,
+    EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWL_EXSTYLE, HICON,
+    HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IDYES, LWA_ALPHA,
+    MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+};
+
+use formats::{file_dialog_filter_utf16, format_display_name, to_wide};
+
+static ICON_BYTES: &[u8] = include_bytes!("../assets/slate.ico");
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(
+        hwnd: HWND,
+        psz_sub_app_name: *const u16,
+        psz_sub_id_list: *const u16,
+    ) -> i32;
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+const COL_BAR: u32 = rgb(20, 22, 27);
+const COL_EDITOR: u32 = rgb(28, 30, 36);
+const COL_HOVER: u32 = rgb(40, 43, 52);
+const COL_CLOSE_HOVER: u32 = rgb(196, 43, 28);
+const COL_BORDER: u32 = rgb(46, 50, 61);
+const COL_ACCENT: u32 = rgb(52, 211, 153);
+const COL_TEXT: u32 = rgb(236, 238, 242);
+const COL_MUTED: u32 = rgb(147, 153, 168);
+
+const TAB_BAR_H: i32 = 34;
+const MENU_BAR_H: i32 = 28;
+const STATUS_BAR_H: i32 = 24;
+const TOP_TOTAL_H: i32 = TAB_BAR_H + MENU_BAR_H;
+const CAPTION_BTN_W: i32 = 46;
+const PAD_X: i32 = 14;
+const PAD_Y: i32 = 8;
+
+const ID_EDIT_BASE: usize = 2000;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const EM_LINEINDEX: u32 = 0x00BB;
+const EM_LINEFROMCHAR: u32 = 0x00C9;
+const EM_SETMARGINS: u32 = 0x00D3;
+const EC_LEFTMARGIN: WPARAM = 0x0001;
+const EC_RIGHTMARGIN: WPARAM = 0x0002;
+
+// Menu command IDs
+const CMD_NEW_TAB: usize = 3001;
+const CMD_OPEN: usize = 3002;
+const CMD_SAVE: usize = 3003;
+const CMD_SAVE_AS: usize = 3004;
+const CMD_CLOSE_TAB: usize = 3005;
+const CMD_EXIT: usize = 3006;
+
+const CMD_UNDO: usize = 3101;
+const CMD_CUT: usize = 3102;
+const CMD_COPY: usize = 3103;
+const CMD_PASTE: usize = 3104;
+const CMD_SELECT_ALL: usize = 3105;
+
+const CMD_ZOOM_IN: usize = 3201;
+const CMD_ZOOM_OUT: usize = 3202;
+const CMD_ZOOM_RESET: usize = 3203;
+const CMD_ALPHA_UP: usize = 3204;
+const CMD_ALPHA_DOWN: usize = 3205;
+const CMD_WORD_WRAP: usize = 3206;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitZone {
+    None,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    CapMin,
+    CapMax,
+    CapClose,
+    MenuFile,
+    MenuEdit,
+    MenuView,
+}
+
+struct Tab {
+    edit: HWND,
+    path: Option<PathBuf>,
+    untitled_num: usize,
+    dirty: bool,
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        let base = match &self.path {
+            Some(p) => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Untitled")
+                .to_string(),
+            None => format!("Untitled-{}.txt", self.untitled_num),
+        };
+        if self.dirty {
+            format!("• {base}")
+        } else {
+            base
+        }
+    }
+}
+
+struct AppState {
+    hinstance: HINSTANCE,
+    hwnd_main: HWND,
+    dpi: i32,
+    app_icon: HICON,
+    ui_font: HFONT,
+    edit_font: HFONT,
+    brush_bar: HBRUSH,
+    brush_editor: HBRUSH,
+    edit_font_size: i32,
+    alpha: u8,
+    word_wrap: bool,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_untitled: usize,
+    hover: HitZone,
+    tracking_mouse: bool,
+    tab_rects: Vec<(RECT, RECT)>,
+    new_tab_rect: RECT,
+}
+
+impl AppState {
+    fn s(&self, px: i32) -> i32 {
+        (px * self.dpi + 48) / 96
+    }
+    fn tab_h(&self) -> i32 {
+        self.s(TAB_BAR_H)
+    }
+    fn top_h(&self) -> i32 {
+        self.s(TOP_TOTAL_H)
+    }
+    fn status_h(&self) -> i32 {
+        self.s(STATUS_BAR_H)
+    }
+    fn cap_w(&self) -> i32 {
+        self.s(CAPTION_BTN_W)
+    }
+}
+
+thread_local! {
+    static APP_PTR: Cell<*mut AppState> = const { Cell::new(null_mut()) };
+}
+
+unsafe fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    let ptr = APP_PTR.with(|c| c.get());
+    if ptr.is_null() {
+        None
+    } else {
+        Some(f(&mut *ptr))
+    }
+}
+
+unsafe fn make_font(name: &str, height: i32, weight: i32) -> HFONT {
+    let wide = to_wide(name);
+    CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5, // CLEARTYPE_QUALITY
+        0,
+        wide.as_ptr(),
+    )
+}
+
+unsafe fn load_embedded_icon() -> HICON {
+    if ICON_BYTES.len() > 22 {
+        let png_slice = &ICON_BYTES[22..];
+        CreateIconFromResourceEx(
+            png_slice.as_ptr(),
+            png_slice.len() as u32,
+            1,
+            0x00030000,
+            0,
+            0,
+            0,
+        )
+    } else {
+        null_mut()
+    }
+}
+
+unsafe fn enable_dark_uxtheme() {
+    let lib = LoadLibraryW(to_wide("uxtheme.dll").as_ptr());
+    if !lib.is_null() {
+        // Ordinal 135 = SetPreferredAppMode(AllowDark = 2)
+        if let Some(proc) = GetProcAddress(lib, 135usize as *const u8) {
+            let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
+            f(2);
+        }
+    }
+}
+
+unsafe fn is_maximized(hwnd: HWND) -> bool {
+    let mut wp: WINDOWPLACEMENT = zeroed();
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    GetWindowPlacement(hwnd, &mut wp);
+    wp.showCmd == SW_MAXIMIZE as u32
+}
+
+unsafe fn create_edit(state: &AppState) -> HWND {
+    let class = to_wide("EDIT");
+    let empty = to_wide("");
+    let mut style = WS_CHILD
+        | WS_VSCROLL
+        | ES_MULTILINE as u32
+        | ES_AUTOVSCROLL as u32
+        | ES_NOHIDESEL as u32
+        | ES_WANTRETURN as u32;
+    if !state.word_wrap {
+        style |= 0x00100000; // WS_HSCROLL
+    }
+    let hwnd = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        empty.as_ptr(),
+        style,
+        0,
+        state.top_h() + state.s(PAD_Y),
+        400,
+        400,
+        state.hwnd_main,
+        (ID_EDIT_BASE + state.tabs.len()) as HMENU,
+        state.hinstance,
+        null(),
+    );
+    let _ = SetWindowTheme(hwnd, to_wide("DarkMode_Explorer").as_ptr(), null());
+    SendMessageW(hwnd, EM_SETLIMITTEXT, 0, 0);
+    SendMessageW(hwnd, WM_SETFONT, state.edit_font as WPARAM, 1);
+    let margin = state.s(PAD_X) as isize;
+    SendMessageW(
+        hwnd,
+        EM_SETMARGINS,
+        EC_LEFTMARGIN | EC_RIGHTMARGIN,
+        ((margin << 16) | margin) as LPARAM,
+    );
+    SendMessageW(hwnd, EM_SETMODIFY, 0, 0);
+    hwnd
+}
+
+unsafe fn layout_children(state: &mut AppState) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(state.hwnd_main, &mut rc);
+    let w = (rc.right - rc.left).max(state.s(200));
+    let h = (rc.bottom - rc.top).max(state.s(160));
+
+    let py = state.s(PAD_Y);
+    let top_h = state.top_h();
+    let status_h = state.status_h();
+    let edit_h = (h - top_h - status_h - py).max(40);
+    let margin = state.s(PAD_X) as isize;
+    for tab in &state.tabs {
+        MoveWindow(tab.edit, 0, top_h + py, w, edit_h, 1);
+        SendMessageW(
+            tab.edit,
+            EM_SETMARGINS,
+            EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            ((margin << 16) | margin) as LPARAM,
+        );
+    }
+
+    recompute_tab_rects(state, w);
+}
+
+unsafe fn recompute_tab_rects(state: &mut AppState, win_w: i32) {
+    state.tab_rects.clear();
+    let tab_h = state.tab_h();
+    let cap_w = state.cap_w();
+    let max_tabs_right = (win_w - cap_w * 3 - state.s(38)).max(state.s(120));
+    let count = state.tabs.len().max(1) as i32;
+    let available = (max_tabs_right - state.s(10)).max(state.s(80));
+    let tab_w = (available / count).clamp(state.s(54), state.s(210));
+
+    let mut x = state.s(8);
+    for _ in 0..state.tabs.len() {
+        if x + tab_w > max_tabs_right {
+            break;
+        }
+        let tab_rc = RECT {
+            left: x,
+            top: state.s(4),
+            right: x + tab_w,
+            bottom: tab_h,
+        };
+        let close_rc = RECT {
+            left: tab_rc.right - state.s(24),
+            top: state.s(9),
+            right: tab_rc.right - state.s(6),
+            bottom: tab_h - state.s(5),
+        };
+        state.tab_rects.push((tab_rc, close_rc));
+        x += tab_w + state.s(3);
+    }
+
+    state.new_tab_rect = RECT {
+        left: x + state.s(2),
+        top: state.s(6),
+        right: x + state.s(30),
+        bottom: tab_h - state.s(4),
+    };
+}
+
+unsafe fn switch_tab(state: &mut AppState, new_idx: usize) {
+    if new_idx >= state.tabs.len() {
+        return;
+    }
+    for (i, tab) in state.tabs.iter().enumerate() {
+        ShowWindow(tab.edit, if i == new_idx { SW_SHOW } else { SW_HIDE });
+    }
+    state.active = new_idx;
+    SetFocus(state.tabs[new_idx].edit);
+    InvalidateRect(state.hwnd_main, null(), 0);
+}
+
+unsafe fn add_tab(state: &mut AppState, path: Option<PathBuf>, content: Option<&str>) {
+    let edit = create_edit(state);
+    if let Some(text) = content {
+        let wide = to_wide(text);
+        SetWindowTextW(edit, wide.as_ptr());
+        SendMessageW(edit, EM_SETMODIFY, 0, 0);
+    }
+
+    let untitled_num = if path.is_none() {
+        let n = state.next_untitled;
+        state.next_untitled += 1;
+        n
+    } else {
+        0
+    };
+
+    state.tabs.push(Tab {
+        edit,
+        path,
+        untitled_num,
+        dirty: false,
+    });
+    let idx = state.tabs.len() - 1;
+    layout_children(state);
+    switch_tab(state, idx);
+}
+
+unsafe fn read_edit_text(edit: HWND) -> String {
+    let len = GetWindowTextLengthW(edit);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let copied = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+unsafe fn save_tab(state: &mut AppState, idx: usize, save_as: bool) -> bool {
+    let Some(tab) = state.tabs.get(idx) else {
+        return false;
+    };
+
+    let target_path = if !save_as && tab.path.is_some() {
+        tab.path.clone()
+    } else {
+        let mut file_buf = [0u16; 1024];
+        let clean_name = tab.title().trim_start_matches("• ").to_string();
+        let default_name = to_wide(&clean_name);
+        let copy_len = default_name.len().min(file_buf.len() - 1);
+        file_buf[..copy_len].copy_from_slice(&default_name[..copy_len]);
+
+        let filter = file_dialog_filter_utf16();
+        let def_ext = to_wide("txt");
+
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = state.hwnd_main;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+
+        if GetSaveFileNameW(&mut ofn) == 0 {
+            return false;
+        }
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+    };
+
+    let Some(path) = target_path else {
+        return false;
+    };
+
+    let text = read_edit_text(state.tabs[idx].edit);
+    match fs::write(&path, text.as_bytes()) {
+        Ok(()) => {
+            let tab = &mut state.tabs[idx];
+            tab.path = Some(path);
+            tab.dirty = false;
+            SendMessageW(tab.edit, EM_SETMODIFY, 0, 0);
+            InvalidateRect(state.hwnd_main, null(), 0);
+            true
+        }
+        Err(err) => {
+            let msg = to_wide(&format!("Could not save file:\n{err}"));
+            let title = to_wide("Slate");
+            MessageBoxW(state.hwnd_main, msg.as_ptr(), title.as_ptr(), 0x10);
+            false
+        }
+    }
+}
+
+unsafe fn open_file_dialog(state: &mut AppState) {
+    let mut file_buf = [0u16; 1024];
+    let filter = file_dialog_filter_utf16();
+    let mut ofn: OPENFILENAMEW = zeroed();
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = state.hwnd_main;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
+    open_path(state, path);
+}
+
+unsafe fn open_path(state: &mut AppState, path: PathBuf) {
+    if let Some(idx) = state.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
+        switch_tab(state, idx);
+        return;
+    }
+
+    match fs::read_to_string(&path) {
+        Ok(content) => {
+            let reuse_empty = state.tabs.len() == 1
+                && state.tabs[0].path.is_none()
+                && !state.tabs[0].dirty
+                && GetWindowTextLengthW(state.tabs[0].edit) == 0;
+
+            if reuse_empty {
+                let wide = to_wide(&content);
+                SetWindowTextW(state.tabs[0].edit, wide.as_ptr());
+                SendMessageW(state.tabs[0].edit, EM_SETMODIFY, 0, 0);
+                state.tabs[0].path = Some(path);
+                state.tabs[0].dirty = false;
+                InvalidateRect(state.hwnd_main, null(), 0);
+            } else {
+                add_tab(state, Some(path), Some(&content));
+            }
+        }
+        Err(err) => {
+            let msg = to_wide(&format!("Could not open file:\n{err}"));
+            let title = to_wide("Slate");
+            MessageBoxW(state.hwnd_main, msg.as_ptr(), title.as_ptr(), 0x10);
+        }
+    }
+}
+
+unsafe fn confirm_and_close_tab(state: &mut AppState, idx: usize) -> bool {
+    let Some(tab) = state.tabs.get(idx) else {
+        return true;
+    };
+
+    if tab.dirty {
+        let name = tab.title();
+        let name = name.trim_start_matches("• ");
+        let msg = to_wide(&format!("Save changes to {name}?"));
+        let title = to_wide("Slate");
+        let res = MessageBoxW(
+            state.hwnd_main,
+            msg.as_ptr(),
+            title.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONQUESTION,
+        );
+        if res == IDCANCEL {
+            return false;
+        }
+        if res == IDYES && !save_tab(state, idx, false) {
+            return false;
+        }
+    }
+
+    let removed = state.tabs.remove(idx);
+    DestroyWindow(removed.edit);
+
+    if state.tabs.is_empty() {
+        add_tab(state, None, None);
+    } else {
+        let next = if idx < state.active {
+            state.active - 1
+        } else if idx == state.active {
+            idx.min(state.tabs.len() - 1)
+        } else {
+            state.active
+        };
+        layout_children(state);
+        switch_tab(state, next);
+    }
+    true
+}
+
+unsafe fn adjust_alpha(state: &mut AppState, delta: i16) {
+    state.alpha = (state.alpha as i16 + delta).clamp(64, 255) as u8;
+    let ex = GetWindowLongW(state.hwnd_main, GWL_EXSTYLE);
+    if state.alpha == 255 {
+        if (ex & WS_EX_LAYERED as i32) != 0 {
+            SetWindowLongW(state.hwnd_main, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
+        }
+    } else {
+        if (ex & WS_EX_LAYERED as i32) == 0 {
+            SetWindowLongW(state.hwnd_main, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
+        }
+        SetLayeredWindowAttributes(state.hwnd_main, 0, state.alpha, LWA_ALPHA);
+    }
+    InvalidateRect(state.hwnd_main, null(), 0);
+}
+
+unsafe fn adjust_font(state: &mut AppState, delta: i32) {
+    let next = (state.edit_font_size + delta).clamp(9, 40);
+    if next == state.edit_font_size {
+        return;
+    }
+    state.edit_font_size = next;
+    let new_font = make_font("Consolas", state.s(next), 400);
+    let old = state.edit_font;
+    state.edit_font = new_font;
+    for tab in &state.tabs {
+        SendMessageW(tab.edit, WM_SETFONT, new_font as WPARAM, 1);
+    }
+    if old != null_mut() {
+        DeleteObject(old);
+    }
+    InvalidateRect(state.hwnd_main, null(), 0);
+}
+
+fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn menu_rects(state: &AppState) -> (RECT, RECT, RECT) {
+    let top = state.tab_h();
+    let bot = state.top_h();
+    (
+        RECT { left: state.s(8), top, right: state.s(50), bottom: bot },
+        RECT { left: state.s(52), top, right: state.s(94), bottom: bot },
+        RECT { left: state.s(96), top, right: state.s(142), bottom: bot },
+    )
+}
+
+unsafe fn hit_test_ui(state: &AppState, x: i32, y: i32, win_w: i32) -> HitZone {
+    let tab_h = state.tab_h();
+    let cap_w = state.cap_w();
+    if y >= 0 && y < tab_h {
+        if x >= win_w - cap_w {
+            return HitZone::CapClose;
+        }
+        if x >= win_w - cap_w * 2 {
+            return HitZone::CapMax;
+        }
+        if x >= win_w - cap_w * 3 {
+            return HitZone::CapMin;
+        }
+
+        for (i, (tab_rc, close_rc)) in state.tab_rects.iter().enumerate() {
+            if pt_in_rect(close_rc, x, y) {
+                return HitZone::TabClose(i);
+            }
+            if pt_in_rect(tab_rc, x, y) {
+                return HitZone::Tab(i);
+            }
+        }
+        if pt_in_rect(&state.new_tab_rect, x, y) {
+            return HitZone::NewTab;
+        }
+    }
+
+    let (r_file, r_edit, r_view) = menu_rects(state);
+    if pt_in_rect(&r_file, x, y) {
+        return HitZone::MenuFile;
+    }
+    if pt_in_rect(&r_edit, x, y) {
+        return HitZone::MenuEdit;
+    }
+    if pt_in_rect(&r_view, x, y) {
+        return HitZone::MenuView;
+    }
+
+    HitZone::None
+}
+
+unsafe fn show_popup_menu(state: &mut AppState, kind: HitZone) {
+    let menu = CreatePopupMenu();
+    let (r_file, r_edit, r_view) = menu_rects(state);
+    let anchor = match kind {
+        HitZone::MenuFile => {
+            AppendMenuW(menu, MF_STRING, CMD_NEW_TAB, to_wide("New tab\tCtrl+T").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_OPEN, to_wide("Open...\tCtrl+O").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_SAVE, to_wide("Save\tCtrl+S").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_SAVE_AS, to_wide("Save as...\tCtrl+Shift+S").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CMD_CLOSE_TAB, to_wide("Close tab\tCtrl+W").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_EXIT, to_wide("Exit").as_ptr());
+            r_file
+        }
+        HitZone::MenuEdit => {
+            AppendMenuW(menu, MF_STRING, CMD_UNDO, to_wide("Undo\tCtrl+Z").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CMD_CUT, to_wide("Cut\tCtrl+X").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_COPY, to_wide("Copy\tCtrl+C").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_PASTE, to_wide("Paste\tCtrl+V").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL, to_wide("Select all\tCtrl+A").as_ptr());
+            r_edit
+        }
+        HitZone::MenuView => {
+            AppendMenuW(menu, MF_STRING, CMD_ZOOM_IN, to_wide("Zoom in\tCtrl++").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_ZOOM_OUT, to_wide("Zoom out\tCtrl+-").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_ZOOM_RESET, to_wide("Restore default zoom").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CMD_ALPHA_UP, to_wide("More opaque\tAlt+Up").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_ALPHA_DOWN, to_wide("More transparent\tAlt+Down").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let wrap_flag = MF_STRING | if state.word_wrap { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(menu, wrap_flag, CMD_WORD_WRAP, to_wide("Word wrap").as_ptr());
+            r_view
+        }
+        _ => {
+            DestroyMenu(menu);
+            return;
+        }
+    };
+
+    let mut pt = POINT {
+        x: anchor.left,
+        y: anchor.bottom,
+    };
+    ClientToScreen(state.hwnd_main, &mut pt);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, state.hwnd_main, null());
+    DestroyMenu(menu);
+    state.hover = HitZone::None;
+    InvalidateRect(state.hwnd_main, null(), 0);
+}
+
+unsafe fn compute_caret_status(edit: HWND) -> (usize, usize, usize) {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    SendMessageW(
+        edit,
+        EM_GETSEL,
+        &mut start as *mut u32 as WPARAM,
+        &mut end as *mut u32 as LPARAM,
+    );
+    let line_idx = SendMessageW(edit, EM_LINEFROMCHAR, end as WPARAM, 0).max(0) as usize;
+    let line_start = SendMessageW(edit, EM_LINEINDEX, line_idx as WPARAM, 0).max(0) as usize;
+    let col = (end as usize).saturating_sub(line_start) + 1;
+    let chars = GetWindowTextLengthW(edit).max(0) as usize;
+    (line_idx + 1, col, chars)
+}
+
+unsafe fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32) {
+    SetTextColor(hdc, color);
+    let mut stack = [0u16; 128];
+    let mut len = 0usize;
+    let mut heap: Vec<u16> = Vec::new();
+    for u in text.encode_utf16() {
+        if heap.is_empty() && len < stack.len() {
+            stack[len] = u;
+            len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.extend_from_slice(&stack[..len]);
+            }
+            heap.push(u);
+        }
+    }
+    let mut r = *rc;
+    if heap.is_empty() {
+        DrawTextW(hdc, stack.as_mut_ptr(), len as i32, &mut r, flags);
+    } else {
+        DrawTextW(hdc, heap.as_mut_ptr(), heap.len() as i32, &mut r, flags);
+    }
+}
+
+unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(state.hwnd_main, &mut rc);
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let tab_h = state.tab_h();
+    let top_h = state.top_h();
+    let status_h = state.status_h();
+    let cap_w = state.cap_w();
+
+    let paint_top = paint_rc.top < top_h;
+    let paint_body = paint_rc.top < h - status_h && paint_rc.bottom > tab_h;
+    let paint_status = paint_rc.bottom > h - status_h;
+
+    SetBkMode(hdc, TRANSPARENT as i32);
+    let old_font = SelectObject(hdc, state.ui_font as _);
+
+    if paint_top {
+        let tab_bar_rc = RECT { left: 0, top: 0, right: w, bottom: tab_h };
+        FillRect(hdc, &tab_bar_rc, state.brush_bar);
+    }
+
+    if paint_body {
+        let body_rc = RECT {
+            left: 0,
+            top: tab_h,
+            right: w,
+            bottom: h - status_h,
+        };
+        FillRect(hdc, &body_rc, state.brush_editor);
+    }
+
+    if paint_status {
+        let status_rc = RECT {
+            left: 0,
+            top: h - status_h,
+            right: w,
+            bottom: h,
+        };
+        FillRect(hdc, &status_rc, state.brush_bar);
+    }
+
+    // Subtle divider lines
+    let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+    let old_pen = SelectObject(hdc, pen as _);
+    if paint_top {
+        MoveToEx(hdc, 0, top_h - 1, null_mut());
+        LineTo(hdc, w, top_h - 1);
+    }
+    if paint_status {
+        MoveToEx(hdc, 0, h - status_h, null_mut());
+        LineTo(hdc, w, h - status_h);
+    }
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as _);
+
+    if paint_top {
+        // Tabs
+        for (i, (tab_rc, close_rc)) in state.tab_rects.iter().enumerate() {
+            if i >= state.tabs.len() {
+                break;
+            }
+            let is_active = i == state.active;
+            let is_hover = state.hover == HitZone::Tab(i) || state.hover == HitZone::TabClose(i);
+
+            if is_active || is_hover {
+                let fill = if is_active { COL_EDITOR } else { COL_HOVER };
+                let br = CreateSolidBrush(fill);
+                let pn = CreatePen(PS_SOLID, 1, fill);
+                let op = SelectObject(hdc, pn as _);
+                let ob = SelectObject(hdc, br as _);
+                let rad = state.s(8);
+                RoundRect(
+                    hdc,
+                    tab_rc.left,
+                    tab_rc.top,
+                    tab_rc.right,
+                    tab_rc.bottom + state.s(6),
+                    rad,
+                    rad,
+                );
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+                DeleteObject(br as _);
+                DeleteObject(pn as _);
+
+                if is_active {
+                    let accent_rc = RECT {
+                        left: tab_rc.left + state.s(10),
+                        top: tab_rc.top,
+                        right: tab_rc.right - state.s(10),
+                        bottom: tab_rc.top + state.s(2).max(2),
+                    };
+                    let abr = CreateSolidBrush(COL_ACCENT);
+                    FillRect(hdc, &accent_rc, abr);
+                    DeleteObject(abr as _);
+                }
+            }
+
+            let icon_sz = state.s(14);
+            if i == 0 && state.app_icon != null_mut() {
+                DrawIconEx(
+                    hdc,
+                    tab_rc.left + state.s(8),
+                    tab_rc.top + (tab_rc.bottom - tab_rc.top - icon_sz) / 2,
+                    state.app_icon,
+                    icon_sz,
+                    icon_sz,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                );
+            }
+
+            let text_left = if i == 0 && state.app_icon != null_mut() {
+                tab_rc.left + state.s(28)
+            } else {
+                tab_rc.left + state.s(12)
+            };
+            let label_rc = RECT {
+                left: text_left,
+                top: tab_rc.top,
+                right: close_rc.left - state.s(4),
+                bottom: tab_rc.bottom,
+            };
+            let title = state.tabs[i].title();
+            let col = if is_active { COL_TEXT } else { COL_MUTED };
+            draw_text(
+                hdc,
+                &title,
+                &label_rc,
+                col,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            if is_active || is_hover {
+                if state.hover == HitZone::TabClose(i) {
+                    let hbr = CreateSolidBrush(COL_HOVER);
+                    FillRect(hdc, close_rc, hbr);
+                    DeleteObject(hbr as _);
+                }
+                let cx = (close_rc.left + close_rc.right) / 2;
+                let cy = (close_rc.top + close_rc.bottom) / 2;
+                let r = state.s(3);
+                let stroke = (state.dpi / 96).max(1);
+                let pen = CreatePen(PS_SOLID, stroke, COL_MUTED);
+                let old = SelectObject(hdc, pen as _);
+                MoveToEx(hdc, cx - r, cy - r, null_mut());
+                LineTo(hdc, cx + r + 1, cy + r + 1);
+                MoveToEx(hdc, cx + r, cy - r, null_mut());
+                LineTo(hdc, cx - r - 1, cy + r + 1);
+                SelectObject(hdc, old);
+                DeleteObject(pen as _);
+            }
+        }
+
+        // '+' New Tab button
+        if state.hover == HitZone::NewTab {
+            let hbr = CreateSolidBrush(COL_HOVER);
+            FillRect(hdc, &state.new_tab_rect, hbr);
+            DeleteObject(hbr as _);
+        }
+        {
+            let cx = (state.new_tab_rect.left + state.new_tab_rect.right) / 2;
+            let cy = (state.new_tab_rect.top + state.new_tab_rect.bottom) / 2;
+            let r = state.s(5);
+            let stroke = (state.dpi / 96).max(1);
+            let pen = CreatePen(PS_SOLID, stroke, COL_MUTED);
+            let old = SelectObject(hdc, pen as _);
+            MoveToEx(hdc, cx - r, cy, null_mut());
+            LineTo(hdc, cx + r + 1, cy);
+            MoveToEx(hdc, cx, cy - r, null_mut());
+            LineTo(hdc, cx, cy + r + 1);
+            SelectObject(hdc, old);
+            DeleteObject(pen as _);
+        }
+
+        // Window caption buttons
+        let maximized = is_maximized(state.hwnd_main);
+        let cap_btns = [
+            (HitZone::CapMin, w - cap_w * 3),
+            (HitZone::CapMax, w - cap_w * 2),
+            (HitZone::CapClose, w - cap_w),
+        ];
+        let stroke = (state.dpi / 96).max(1);
+        let r = state.s(5);
+        for (zone, left) in cap_btns {
+            let brc = RECT {
+                left,
+                top: 0,
+                right: left + cap_w,
+                bottom: tab_h,
+            };
+            if state.hover == zone {
+                let col = if zone == HitZone::CapClose {
+                    COL_CLOSE_HOVER
+                } else {
+                    COL_HOVER
+                };
+                let hbr = CreateSolidBrush(col);
+                FillRect(hdc, &brc, hbr);
+                DeleteObject(hbr as _);
+            }
+
+            let cx = (brc.left + brc.right) / 2;
+            let cy = (brc.top + brc.bottom) / 2;
+            let pen = CreatePen(PS_SOLID, stroke, COL_TEXT);
+            let old_pen = SelectObject(hdc, pen as _);
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32));
+
+            match zone {
+                HitZone::CapMin => {
+                    MoveToEx(hdc, cx - r, cy, null_mut());
+                    LineTo(hdc, cx + r + 1, cy);
+                }
+                HitZone::CapMax => {
+                    if maximized {
+                        let s2 = state.s(3);
+                        Rectangle(hdc, cx - s2, cy - r, cx + r, cy + s2);
+                        let fill_col = if state.hover == zone { COL_HOVER } else { COL_BAR };
+                        let fbr = CreateSolidBrush(fill_col);
+                        let front = RECT { left: cx - r, top: cy - s2, right: cx + s2, bottom: cy + r };
+                        FillRect(hdc, &front, fbr);
+                        DeleteObject(fbr as _);
+                        Rectangle(hdc, cx - r, cy - s2, cx + s2, cy + r);
+                    } else {
+                        Rectangle(hdc, cx - r, cy - r, cx + r, cy + r);
+                    }
+                }
+                HitZone::CapClose => {
+                    MoveToEx(hdc, cx - r, cy - r, null_mut());
+                    LineTo(hdc, cx + r + 1, cy + r + 1);
+                    MoveToEx(hdc, cx + r, cy - r, null_mut());
+                    LineTo(hdc, cx - r - 1, cy + r + 1);
+                }
+                _ => {}
+            }
+
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            DeleteObject(pen as _);
+        }
+
+        // Menu items: File  Edit  View
+        let (r_file, r_edit, r_view) = menu_rects(state);
+        for (zone, mrc, label) in [
+            (HitZone::MenuFile, r_file, "File"),
+            (HitZone::MenuEdit, r_edit, "Edit"),
+            (HitZone::MenuView, r_view, "View"),
+        ] {
+            if state.hover == zone {
+                let hbr = CreateSolidBrush(COL_HOVER);
+                FillRect(hdc, &mrc, hbr);
+                DeleteObject(hbr as _);
+            }
+            draw_text(hdc, label, &mrc, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    if paint_status {
+        if let Some(tab) = state.tabs.get(state.active) {
+            let (ln, col, chars) = compute_caret_status(tab.edit);
+            let fmt = format_display_name(tab.path.as_deref());
+            let left_info = format!("Ln {ln}, Col {col}     {chars} characters     {fmt}");
+            let right_block_w = state.s(260);
+            let pad = state.s(14);
+            let left_rc = RECT {
+                left: pad,
+                top: h - status_h,
+                right: (w - right_block_w).max(pad + 40),
+                bottom: h,
+            };
+            draw_text(
+                hdc,
+                &left_info,
+                &left_rc,
+                COL_MUTED,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            let opacity_pct = ((state.alpha as f32 / 255.0) * 100.0).round() as i32;
+            let right_info = format!("{opacity_pct}%     Windows (CRLF)     UTF-8");
+            let right_rc = RECT {
+                left: (w - state.s(250)).max(pad),
+                top: h - status_h,
+                right: w - pad,
+                bottom: h,
+            };
+            draw_text(
+                hdc,
+                &right_info,
+                &right_rc,
+                COL_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
+
+    SelectObject(hdc, old_font);
+}
+
+unsafe fn toggle_word_wrap(state: &mut AppState) {
+    state.word_wrap = !state.word_wrap;
+    let active_idx = state.active;
+    for i in 0..state.tabs.len() {
+        let old_edit = state.tabs[i].edit;
+        let text = read_edit_text(old_edit);
+        let dirty = state.tabs[i].dirty;
+        let new_edit = create_edit(state);
+        let wide = to_wide(&text);
+        SetWindowTextW(new_edit, wide.as_ptr());
+        SendMessageW(new_edit, EM_SETMODIFY, if dirty { 1 } else { 0 }, 0);
+        DestroyWindow(old_edit);
+        state.tabs[i].edit = new_edit;
+    }
+    layout_children(state);
+    switch_tab(state, active_idx);
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let pref: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const _, 4);
+            let dark: u32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const u32 as *const _, 4);
+            let border_col: u32 = COL_BORDER;
+            let _ = DwmSetWindowAttribute(hwnd, 34, &border_col as *const u32 as *const _, 4);
+
+            let hinstance = GetModuleHandleW(null());
+            let app_icon = load_embedded_icon();
+            if app_icon != null_mut() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, app_icon as LPARAM);
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, app_icon as LPARAM);
+            }
+
+            let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+            let ui_font = make_font("Segoe UI", (14 * dpi + 48) / 96, 400);
+            let edit_font = make_font("Consolas", (15 * dpi + 48) / 96, 400);
+            let brush_bar = CreateSolidBrush(COL_BAR);
+            let brush_editor = CreateSolidBrush(COL_EDITOR);
+
+            let mut state = AppState {
+                hinstance,
+                hwnd_main: hwnd,
+                dpi,
+                app_icon,
+                ui_font,
+                edit_font,
+                brush_bar,
+                brush_editor,
+                edit_font_size: 15,
+                alpha: 255,
+                word_wrap: true,
+                tabs: Vec::new(),
+                active: 0,
+                next_untitled: 1,
+                hover: HitZone::None,
+                tracking_mouse: false,
+                tab_rects: Vec::new(),
+                new_tab_rect: zeroed(),
+            };
+
+            let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+            if args.is_empty() {
+                add_tab(&mut state, None, None);
+            } else {
+                for p in args {
+                    open_path(&mut state, p);
+                }
+                if state.tabs.is_empty() {
+                    add_tab(&mut state, None, None);
+                }
+            }
+
+            let ptr = Box::into_raw(Box::new(state));
+            APP_PTR.with(|c| c.set(ptr));
+
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            0
+        }
+
+        WM_NCCALCSIZE => {
+            if wparam != 0 {
+                if is_maximized(hwnd) {
+                    let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let pad = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    params.rgrc[0].left += pad;
+                    params.rgrc[0].top += pad;
+                    params.rgrc[0].right -= pad;
+                    params.rgrc[0].bottom -= pad;
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+
+        WM_NCHITTEST => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr: RECT = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+
+            if !is_maximized(hwnd) {
+                let b = 6;
+                let left = x < wr.left + b;
+                let right = x >= wr.right - b;
+                let top = y < wr.top + b;
+                let bottom = y >= wr.bottom - b;
+                match (left, right, top, bottom) {
+                    (true, false, true, false) => return HTTOPLEFT as LRESULT,
+                    (false, true, true, false) => return HTTOPRIGHT as LRESULT,
+                    (true, false, false, true) => return HTBOTTOMLEFT as LRESULT,
+                    (false, true, false, true) => return HTBOTTOMRIGHT as LRESULT,
+                    (true, false, false, false) => return HTLEFT as LRESULT,
+                    (false, true, false, false) => return HTRIGHT as LRESULT,
+                    (false, false, true, false) => return HTTOP as LRESULT,
+                    (false, false, false, true) => return HTBOTTOM as LRESULT,
+                    _ => {}
+                }
+            }
+
+            let cx = x - wr.left;
+            let cy = y - wr.top;
+            let win_w = wr.right - wr.left;
+            let is_caption = with_app(|st| {
+                cy >= 0 && cy < st.tab_h() && hit_test_ui(st, cx, cy, win_w) == HitZone::None
+            })
+            .unwrap_or(false);
+            if is_caption {
+                HTCAPTION as LRESULT
+            } else {
+                HTCLIENT as LRESULT
+            }
+        }
+
+        WM_ERASEBKGND => 1,
+
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with_app(|state| {
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                let mem_dc = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old_bmp = SelectObject(mem_dc, bmp as _);
+                paint_window(mem_dc, state, &ps.rcPaint);
+                BitBlt(
+                    hdc,
+                    ps.rcPaint.left,
+                    ps.rcPaint.top,
+                    ps.rcPaint.right - ps.rcPaint.left,
+                    ps.rcPaint.bottom - ps.rcPaint.top,
+                    mem_dc,
+                    ps.rcPaint.left,
+                    ps.rcPaint.top,
+                    SRCCOPY,
+                );
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(bmp as _);
+                DeleteDC(mem_dc);
+            });
+            EndPaint(hwnd, &ps);
+            0
+        }
+
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_EDITOR);
+            with_app(|st| st.brush_editor as LRESULT).unwrap_or(0)
+        }
+
+        WM_SIZE => {
+            with_app(|state| {
+                layout_children(state);
+            });
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+
+        WM_DPICHANGED => {
+            let new_dpi = (wparam & 0xFFFF) as i32;
+            let suggested = &*(lparam as *const RECT);
+            with_app(|state| {
+                state.dpi = new_dpi.max(96);
+                let old_ui = state.ui_font;
+                let old_edit = state.edit_font;
+                state.ui_font = make_font("Segoe UI", state.s(14), 400);
+                state.edit_font = make_font("Consolas", state.s(state.edit_font_size), 400);
+                for tab in &state.tabs {
+                    SendMessageW(tab.edit, WM_SETFONT, state.edit_font as WPARAM, 1);
+                }
+                DeleteObject(old_ui);
+                DeleteObject(old_edit);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                layout_children(state);
+            });
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|state| {
+                if !state.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    state.tracking_mouse = true;
+                }
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let next = hit_test_ui(state, x, y, rc.right - rc.left);
+                if next != state.hover {
+                    state.hover = next;
+                    let top_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: rc.right,
+                        bottom: state.top_h(),
+                    };
+                    InvalidateRect(hwnd, &top_rc, 0);
+                }
+            });
+            0
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|state| {
+                state.tracking_mouse = false;
+                if state.hover != HitZone::None {
+                    state.hover = HitZone::None;
+                    let mut rc: RECT = zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let top_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: rc.right,
+                        bottom: state.top_h(),
+                    };
+                    InvalidateRect(hwnd, &top_rc, 0);
+                }
+            });
+            0
+        }
+
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|state| {
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                match hit_test_ui(state, x, y, rc.right - rc.left) {
+                    HitZone::Tab(i) => switch_tab(state, i),
+                    HitZone::TabClose(i) => {
+                        confirm_and_close_tab(state, i);
+                    }
+                    HitZone::NewTab => add_tab(state, None, None),
+                    HitZone::CapMin => {
+                        ShowWindow(hwnd, SW_SHOWMINIMIZED);
+                    }
+                    HitZone::CapMax => {
+                        let cmd = if is_maximized(hwnd) { SW_RESTORE } else { SW_MAXIMIZE };
+                        ShowWindow(hwnd, cmd);
+                    }
+                    HitZone::CapClose => {
+                        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    zone @ (HitZone::MenuFile | HitZone::MenuEdit | HitZone::MenuView) => {
+                        show_popup_menu(state, zone);
+                    }
+                    HitZone::None => {}
+                }
+            });
+            0
+        }
+
+        WM_MBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|state| {
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if let HitZone::Tab(i) | HitZone::TabClose(i) =
+                    hit_test_ui(state, x, y, rc.right - rc.left)
+                {
+                    confirm_and_close_tab(state, i);
+                }
+            });
+            0
+        }
+
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+
+            if code == EN_CHANGE {
+                let edit_hwnd = lparam as HWND;
+                with_app(|state| {
+                    if let Some(idx) = state.tabs.iter().position(|t| t.edit == edit_hwnd) {
+                        let empty_untitled = state.tabs[idx].path.is_none()
+                            && GetWindowTextLengthW(edit_hwnd) == 0;
+                        let modified = if empty_untitled {
+                            SendMessageW(edit_hwnd, EM_SETMODIFY, 0, 0);
+                            false
+                        } else {
+                            SendMessageW(edit_hwnd, EM_GETMODIFY, 0, 0) != 0
+                        };
+                        let dirty_changed = state.tabs[idx].dirty != modified;
+                        state.tabs[idx].dirty = modified;
+                        let mut rc: RECT = zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        if dirty_changed {
+                            let tab_rc = RECT {
+                                left: 0,
+                                top: 0,
+                                right: rc.right,
+                                bottom: state.tab_h(),
+                            };
+                            InvalidateRect(hwnd, &tab_rc, 0);
+                        }
+                        let status_rc = RECT {
+                            left: 0,
+                            top: rc.bottom - state.status_h(),
+                            right: rc.right,
+                            bottom: rc.bottom,
+                        };
+                        InvalidateRect(hwnd, &status_rc, 0);
+                    }
+                });
+                return 0;
+            }
+
+            with_app(|state| match id {
+                CMD_NEW_TAB => add_tab(state, None, None),
+                CMD_OPEN => open_file_dialog(state),
+                CMD_SAVE => {
+                    let active = state.active;
+                    save_tab(state, active, false);
+                }
+                CMD_SAVE_AS => {
+                    let active = state.active;
+                    save_tab(state, active, true);
+                }
+                CMD_CLOSE_TAB => {
+                    let active = state.active;
+                    confirm_and_close_tab(state, active);
+                }
+                CMD_EXIT => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                CMD_UNDO => {
+                    if let Some(t) = state.tabs.get(state.active) {
+                        SendMessageW(t.edit, 0x00C7 /* EM_UNDO */, 0, 0);
+                    }
+                }
+                CMD_CUT => {
+                    if let Some(t) = state.tabs.get(state.active) {
+                        SendMessageW(t.edit, 0x0300 /* WM_CUT */, 0, 0);
+                    }
+                }
+                CMD_COPY => {
+                    if let Some(t) = state.tabs.get(state.active) {
+                        SendMessageW(t.edit, 0x0301 /* WM_COPY */, 0, 0);
+                    }
+                }
+                CMD_PASTE => {
+                    if let Some(t) = state.tabs.get(state.active) {
+                        SendMessageW(t.edit, 0x0302 /* WM_PASTE */, 0, 0);
+                    }
+                }
+                CMD_SELECT_ALL => {
+                    if let Some(t) = state.tabs.get(state.active) {
+                        SendMessageW(t.edit, EM_SETSEL, 0, -1);
+                    }
+                }
+                CMD_ZOOM_IN => adjust_font(state, 2),
+                CMD_ZOOM_OUT => adjust_font(state, -2),
+                CMD_ZOOM_RESET => {
+                    state.edit_font_size = 13;
+                    adjust_font(state, 2);
+                }
+                CMD_ALPHA_UP => adjust_alpha(state, 15),
+                CMD_ALPHA_DOWN => adjust_alpha(state, -15),
+                CMD_WORD_WRAP => toggle_word_wrap(state),
+                _ => {}
+            });
+            0
+        }
+
+        WM_CLOSE => {
+            let can_close = with_app(|state| {
+                while let Some(dirty_idx) = state.tabs.iter().position(|t| t.dirty) {
+                    switch_tab(state, dirty_idx);
+                    if !confirm_and_close_tab(state, dirty_idx) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .unwrap_or(true);
+            if can_close {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+
+        WM_DESTROY => {
+            let ptr = APP_PTR.with(|c| c.replace(null_mut()));
+            if !ptr.is_null() {
+                let state = Box::from_raw(ptr);
+                DeleteObject(state.ui_font);
+                DeleteObject(state.edit_font);
+                DeleteObject(state.brush_bar);
+                DeleteObject(state.brush_editor);
+                if state.app_icon != null_mut() {
+                    DestroyIcon(state.app_icon);
+                }
+            }
+            PostQuitMessage(0);
+            0
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn handle_hotkey(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN {
+        return false;
+    }
+
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+    let alt = GetKeyState(VK_MENU as i32) < 0;
+    let vk = msg.wParam as u32;
+
+    if alt && (vk == 0x26 || vk == 0x28) {
+        let delta = if vk == 0x26 { 15 } else { -15 };
+        with_app(|state| adjust_alpha(state, delta));
+        return true;
+    }
+
+    if !ctrl {
+        return false;
+    }
+
+    with_app(|state| match vk {
+        0x4E | 0x54 => {
+            add_tab(state, None, None);
+            true
+        }
+        0x57 => {
+            let active = state.active;
+            confirm_and_close_tab(state, active);
+            true
+        }
+        0x4F => {
+            open_file_dialog(state);
+            true
+        }
+        0x53 => {
+            let active = state.active;
+            save_tab(state, active, shift);
+            true
+        }
+        0x41 => {
+            if let Some(tab) = state.tabs.get(state.active) {
+                SendMessageW(tab.edit, EM_SETSEL, 0, -1);
+            }
+            true
+        }
+        0x09 => {
+            if state.tabs.len() > 1 {
+                let len = state.tabs.len();
+                let next = if shift {
+                    (state.active + len - 1) % len
+                } else {
+                    (state.active + 1) % len
+                };
+                switch_tab(state, next);
+            }
+            true
+        }
+        0xBB | 0x6B => {
+            adjust_font(state, 2);
+            true
+        }
+        0xBD | 0x6D => {
+            adjust_font(state, -2);
+            true
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        enable_dark_uxtheme();
+        let hinstance = GetModuleHandleW(null());
+        let class_name = to_wide("SlateNotepadWin11");
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let sys_dpi = (GetDpiForSystem() as i32).max(96);
+        let init_w = (900 * sys_dpi + 48) / 96;
+        let init_h = (580 * sys_dpi + 48) / 96;
+
+        let title = to_wide("Slate");
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            init_w,
+            init_h,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        );
+
+        ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if !handle_hotkey(&msg) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYUP
+                    || msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
+                {
+                    with_app(|state| {
+                        if let Some(t) = state.tabs.get(state.active) {
+                            if msg.hwnd == t.edit {
+                                let mut rc: RECT = zeroed();
+                                GetClientRect(state.hwnd_main, &mut rc);
+                                let status_rc = RECT {
+                                    left: 0,
+                                    top: rc.bottom - state.status_h(),
+                                    right: rc.right,
+                                    bottom: rc.bottom,
+                                };
+                                InvalidateRect(state.hwnd_main, &status_rc, 0);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
