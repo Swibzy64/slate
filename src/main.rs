@@ -33,24 +33,26 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
     VK_SHIFT,
 };
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
-    GetMessageW, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL,
-    EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWL_EXSTYLE, HICON,
-    HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IDYES, LWA_ALPHA,
-    MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CallWindowProcW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx,
+    GetClientRect, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW,
+    MoveWindow, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, DI_NORMAL, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN,
+    GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDCANCEL, IDYES, LWA_ALPHA, MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, SW_HIDE, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 use formats::{file_dialog_filter_utf16, format_display_name, to_wide};
@@ -108,6 +110,9 @@ const CMD_CUT: usize = 3102;
 const CMD_COPY: usize = 3103;
 const CMD_PASTE: usize = 3104;
 const CMD_SELECT_ALL: usize = 3105;
+const CMD_COPY_ALL: usize = 3106;
+
+const TIMER_COPY_FEEDBACK: usize = 1;
 
 const CMD_ZOOM_IN: usize = 3201;
 const CMD_ZOOM_OUT: usize = 3202;
@@ -128,6 +133,7 @@ enum HitZone {
     MenuFile,
     MenuEdit,
     MenuView,
+    CopyAll,
 }
 
 struct Tab {
@@ -174,6 +180,7 @@ struct AppState {
     tracking_mouse: bool,
     tab_rects: Vec<(RECT, RECT)>,
     new_tab_rect: RECT,
+    copied_feedback: bool,
 }
 
 impl AppState {
@@ -262,6 +269,27 @@ unsafe fn is_maximized(hwnd: HWND) -> bool {
     wp.showCmd == SW_MAXIMIZE as u32
 }
 
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DROPFILES {
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            return SendMessageW(parent, WM_DROPFILES, wparam, lparam);
+        }
+    }
+    let orig_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if orig_ptr != 0 {
+        let orig: WNDPROC = std::mem::transmute(orig_ptr);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
 unsafe fn create_edit(state: &AppState) -> HWND {
     let class = to_wide("EDIT");
     let empty = to_wide("");
@@ -289,6 +317,9 @@ unsafe fn create_edit(state: &AppState) -> HWND {
         null(),
     );
     let _ = SetWindowTheme(hwnd, to_wide("DarkMode_Explorer").as_ptr(), null());
+    DragAcceptFiles(hwnd, 1);
+    let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, edit_subclass_proc as isize);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, orig);
     SendMessageW(hwnd, EM_SETLIMITTEXT, 0, 0);
     SendMessageW(hwnd, WM_SETFONT, state.edit_font as WPARAM, 1);
     let margin = state.s(PAD_X) as isize;
@@ -613,6 +644,50 @@ fn menu_rects(state: &AppState) -> (RECT, RECT, RECT) {
     )
 }
 
+fn copy_all_rect(state: &AppState, win_w: i32) -> RECT {
+    RECT {
+        left: (win_w - state.s(82)).max(state.s(160)),
+        top: state.tab_h() + state.s(2),
+        right: (win_w - state.s(10)).max(state.s(220)),
+        bottom: state.top_h() - state.s(2),
+    }
+}
+
+unsafe fn copy_all_from_active(state: &mut AppState) {
+    let Some(tab) = state.tabs.get(state.active) else {
+        return;
+    };
+    let edit = tab.edit;
+    if GetWindowTextLengthW(edit) <= 0 {
+        return;
+    }
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    SendMessageW(
+        edit,
+        EM_GETSEL,
+        &mut start as *mut u32 as WPARAM,
+        &mut end as *mut u32 as LPARAM,
+    );
+    SendMessageW(edit, WM_SETREDRAW, 0, 0);
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    SendMessageW(edit, 0x0301 /* WM_COPY */, 0, 0);
+    SendMessageW(edit, EM_SETSEL, start as WPARAM, end as LPARAM);
+    SendMessageW(edit, WM_SETREDRAW, 1, 0);
+
+    state.copied_feedback = true;
+    SetTimer(state.hwnd_main, TIMER_COPY_FEEDBACK, 1500, None);
+    let mut rc: RECT = zeroed();
+    GetClientRect(state.hwnd_main, &mut rc);
+    let menu_rc = RECT {
+        left: 0,
+        top: state.tab_h(),
+        right: rc.right,
+        bottom: state.top_h(),
+    };
+    InvalidateRect(state.hwnd_main, &menu_rc, 0);
+}
+
 unsafe fn hit_test_ui(state: &AppState, x: i32, y: i32, win_w: i32) -> HitZone {
     let tab_h = state.tab_h();
     let cap_w = state.cap_w();
@@ -650,6 +725,9 @@ unsafe fn hit_test_ui(state: &AppState, x: i32, y: i32, win_w: i32) -> HitZone {
     if pt_in_rect(&r_view, x, y) {
         return HitZone::MenuView;
     }
+    if pt_in_rect(&copy_all_rect(state, win_w), x, y) {
+        return HitZone::CopyAll;
+    }
 
     HitZone::None
 }
@@ -676,6 +754,7 @@ unsafe fn show_popup_menu(state: &mut AppState, kind: HitZone) {
             AppendMenuW(menu, MF_STRING, CMD_PASTE, to_wide("Paste\tCtrl+V").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_SELECT_ALL, to_wide("Select all\tCtrl+A").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_COPY_ALL, to_wide("Copy all\tCtrl+Shift+C").as_ptr());
             r_edit
         }
         HitZone::MenuView => {
@@ -1004,6 +1083,27 @@ unsafe fn paint_window(hdc: HDC, state: &AppState, paint_rc: &RECT) {
             }
             draw_text(hdc, label, &mrc, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
+
+        // Right-aligned quick 'Copy all' button
+        let copy_rc = copy_all_rect(state, w);
+        if state.hover == HitZone::CopyAll || state.copied_feedback {
+            let hbr = CreateSolidBrush(COL_HOVER);
+            let pn = CreatePen(PS_SOLID, 1, COL_HOVER);
+            let op = SelectObject(hdc, pn as _);
+            let ob = SelectObject(hdc, hbr as _);
+            let rad = state.s(6);
+            RoundRect(hdc, copy_rc.left, copy_rc.top, copy_rc.right, copy_rc.bottom, rad, rad);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            DeleteObject(hbr as _);
+            DeleteObject(pn as _);
+        }
+        let (copy_label, copy_col) = if state.copied_feedback {
+            ("Copied!", COL_ACCENT)
+        } else {
+            ("Copy all", COL_MUTED)
+        };
+        draw_text(hdc, copy_label, &copy_rc, copy_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     if paint_status {
@@ -1120,7 +1220,10 @@ unsafe extern "system" fn wnd_proc(
                 tracking_mouse: false,
                 tab_rects: Vec::new(),
                 new_tab_rect: zeroed(),
+                copied_feedback: false,
             };
+
+            DragAcceptFiles(hwnd, 1);
 
             let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
             if args.is_empty() {
@@ -1358,6 +1461,9 @@ unsafe extern "system" fn wnd_proc(
                     zone @ (HitZone::MenuFile | HitZone::MenuEdit | HitZone::MenuView) => {
                         show_popup_menu(state, zone);
                     }
+                    HitZone::CopyAll => {
+                        copy_all_from_active(state);
+                    }
                     HitZone::None => {}
                 }
             });
@@ -1463,6 +1569,7 @@ unsafe extern "system" fn wnd_proc(
                         SendMessageW(t.edit, EM_SETSEL, 0, -1);
                     }
                 }
+                CMD_COPY_ALL => copy_all_from_active(state),
                 CMD_ZOOM_IN => adjust_font(state, 2),
                 CMD_ZOOM_OUT => adjust_font(state, -2),
                 CMD_ZOOM_RESET => {
@@ -1474,6 +1581,46 @@ unsafe extern "system" fn wnd_proc(
                 CMD_WORD_WRAP => toggle_word_wrap(state),
                 _ => {}
             });
+            0
+        }
+
+        WM_DROPFILES => {
+            let hdrop = wparam as HDROP;
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0);
+            with_app(|state| {
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+                    if len > 0 {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..copied as usize]));
+                        if path.is_file() {
+                            open_path(state, path);
+                        }
+                    }
+                }
+            });
+            DragFinish(hdrop);
+            SetForegroundWindow(hwnd);
+            0
+        }
+
+        WM_TIMER => {
+            if wparam == TIMER_COPY_FEEDBACK {
+                KillTimer(hwnd, TIMER_COPY_FEEDBACK);
+                with_app(|state| {
+                    state.copied_feedback = false;
+                    let mut rc: RECT = zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let menu_rc = RECT {
+                        left: 0,
+                        top: state.tab_h(),
+                        right: rc.right,
+                        bottom: state.top_h(),
+                    };
+                    InvalidateRect(hwnd, &menu_rc, 0);
+                });
+            }
             0
         }
 
@@ -1557,6 +1704,10 @@ unsafe fn handle_hotkey(msg: &MSG) -> bool {
             if let Some(tab) = state.tabs.get(state.active) {
                 SendMessageW(tab.edit, EM_SETSEL, 0, -1);
             }
+            true
+        }
+        0x43 if shift => {
+            copy_all_from_active(state);
             true
         }
         0x09 => {

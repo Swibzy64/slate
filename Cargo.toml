@@ -1,6 +1,6 @@
 [package]
 name = "slate"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2021"
 description = "Slate — ultra-lightweight dark tabbed notepad in pure Win32 Rust"
 
@@ -14,6 +14,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
