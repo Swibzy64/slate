@@ -18,6 +18,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_VCENTER, HBRUSH, HDC, HFONT, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -30,8 +34,8 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
-    VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -48,11 +52,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDCANCEL, IDYES, LWA_ALPHA, MB_ICONQUESTION, MB_YESNOCANCEL, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOWPLACEMENT,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SETICON,
+    WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 use formats::{file_dialog_filter_utf16, format_display_name, to_wide};
@@ -120,6 +125,13 @@ const CMD_ZOOM_RESET: usize = 3203;
 const CMD_ALPHA_UP: usize = 3204;
 const CMD_ALPHA_DOWN: usize = 3205;
 const CMD_WORD_WRAP: usize = 3206;
+const CMD_CONTEXT_MENU: usize = 3207;
+
+const CMD_CLEAR_RECENT: usize = 3300;
+const CMD_RECENT_BASE: usize = 3301;
+const MAX_RECENT: usize = 10;
+const MF_POPUP: u32 = 0x0000_0010;
+const MF_GRAYED: u32 = 0x0000_0001;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HitZone {
@@ -181,6 +193,10 @@ struct AppState {
     tab_rects: Vec<(RECT, RECT)>,
     new_tab_rect: RECT,
     copied_feedback: bool,
+    recent_files: Vec<PathBuf>,
+    dragging_tab: Option<usize>,
+    drag_start_x: i32,
+    drag_moved: bool,
 }
 
 impl AppState {
@@ -444,6 +460,114 @@ unsafe fn read_edit_text(edit: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied as usize])
 }
 
+fn portable_recent_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("slate_recent.txt")))
+}
+
+fn appdata_recent_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Slate").join("recent.txt"))
+}
+
+fn load_recent_files() -> Vec<PathBuf> {
+    let text = portable_recent_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .or_else(|| appdata_recent_path().and_then(|p| fs::read_to_string(p).ok()));
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .take(MAX_RECENT)
+        .collect()
+}
+
+fn save_recent_files(list: &[PathBuf]) {
+    let body: String = list
+        .iter()
+        .take(MAX_RECENT)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(p) = portable_recent_path() {
+        if fs::write(&p, &body).is_ok() {
+            return;
+        }
+    }
+    if let Some(p) = appdata_recent_path() {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, body);
+    }
+}
+
+fn record_recent(state: &mut AppState, path: &std::path::Path) {
+    let p = path.to_path_buf();
+    state.recent_files.retain(|x| x != &p);
+    state.recent_files.insert(0, p);
+    state.recent_files.truncate(MAX_RECENT);
+    save_recent_files(&state.recent_files);
+}
+
+unsafe fn reg_set_sz(hkey: HKEY, name: Option<&str>, value: &str) -> bool {
+    let wide_val = to_wide(value);
+    let wide_name = name.map(to_wide);
+    let name_ptr = wide_name.as_ref().map(|v| v.as_ptr()).unwrap_or(null());
+    RegSetValueExW(
+        hkey,
+        name_ptr,
+        0,
+        REG_SZ,
+        wide_val.as_ptr() as *const u8,
+        (wide_val.len() * 2) as u32,
+    ) == 0
+}
+
+unsafe fn is_context_menu_enabled() -> bool {
+    let mut hkey: HKEY = null_mut();
+    let subkey = to_wide(r"Software\Classes\*\shell\Slate\command");
+    let ok = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0;
+    if ok {
+        RegCloseKey(hkey);
+    }
+    ok
+}
+
+unsafe fn toggle_context_menu(hwnd: HWND) {
+    let base_subkey = to_wide(r"Software\Classes\*\shell\Slate");
+    if is_context_menu_enabled() {
+        let res = RegDeleteTreeW(HKEY_CURRENT_USER, base_subkey.as_ptr());
+        if res != 0 {
+            let msg = to_wide("Could not remove 'Open with Slate' context menu entry.");
+            let title = to_wide("Slate");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), 0x10);
+        }
+        return;
+    }
+
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe_path.to_string_lossy();
+    let mut hkey: HKEY = null_mut();
+    if RegCreateKeyW(HKEY_CURRENT_USER, base_subkey.as_ptr(), &mut hkey) == 0 {
+        reg_set_sz(hkey, None, "Open with Slate");
+        reg_set_sz(hkey, Some("Icon"), &format!("\"{exe_str}\",0"));
+        RegCloseKey(hkey);
+    }
+
+    let cmd_subkey = to_wide(r"Software\Classes\*\shell\Slate\command");
+    let mut hcmd: HKEY = null_mut();
+    if RegCreateKeyW(HKEY_CURRENT_USER, cmd_subkey.as_ptr(), &mut hcmd) == 0 {
+        reg_set_sz(hcmd, None, &format!("\"{exe_str}\" \"%1\""));
+        RegCloseKey(hcmd);
+    }
+}
+
 unsafe fn save_tab(state: &mut AppState, idx: usize, save_as: bool) -> bool {
     let Some(tab) = state.tabs.get(idx) else {
         return false;
@@ -485,6 +609,7 @@ unsafe fn save_tab(state: &mut AppState, idx: usize, save_as: bool) -> bool {
     let text = read_edit_text(state.tabs[idx].edit);
     match fs::write(&path, text.as_bytes()) {
         Ok(()) => {
+            record_recent(state, &path);
             let tab = &mut state.tabs[idx];
             tab.path = Some(path);
             tab.dirty = false;
@@ -542,6 +667,7 @@ unsafe fn open_path(state: &mut AppState, path: PathBuf) {
 
     match fs::read_to_string(&path) {
         Ok(raw_content) => {
+            record_recent(state, &path);
             let content = normalize_to_crlf(&raw_content);
             let reuse_empty = state.tabs.len() == 1
                 && state.tabs[0].path.is_none()
@@ -753,6 +879,33 @@ unsafe fn show_popup_menu(state: &mut AppState, kind: HitZone) {
         HitZone::MenuFile => {
             AppendMenuW(menu, MF_STRING, CMD_NEW_TAB, to_wide("New tab\tCtrl+T").as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_OPEN, to_wide("Open...\tCtrl+O").as_ptr());
+
+            let recent_menu = CreatePopupMenu();
+            if state.recent_files.is_empty() {
+                AppendMenuW(recent_menu, MF_STRING | MF_GRAYED, 0, to_wide("(Empty)").as_ptr());
+            } else {
+                for (i, p) in state.recent_files.iter().take(MAX_RECENT).enumerate() {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Untitled");
+                    let parent = p
+                        .parent()
+                        .and_then(|d| d.to_str())
+                        .unwrap_or("");
+                    let label = format!("{name}   ({parent})");
+                    AppendMenuW(
+                        recent_menu,
+                        MF_STRING,
+                        CMD_RECENT_BASE + i,
+                        to_wide(&label).as_ptr(),
+                    );
+                }
+                AppendMenuW(recent_menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(recent_menu, MF_STRING, CMD_CLEAR_RECENT, to_wide("Clear recent").as_ptr());
+            }
+            AppendMenuW(menu, MF_POPUP, recent_menu as usize, to_wide("Recent").as_ptr());
+
             AppendMenuW(menu, MF_STRING, CMD_SAVE, to_wide("Save\tCtrl+S").as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_SAVE_AS, to_wide("Save as...\tCtrl+Shift+S").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -781,6 +934,18 @@ unsafe fn show_popup_menu(state: &mut AppState, kind: HitZone) {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let wrap_flag = MF_STRING | if state.word_wrap { MF_CHECKED } else { MF_UNCHECKED };
             AppendMenuW(menu, wrap_flag, CMD_WORD_WRAP, to_wide("Word wrap").as_ptr());
+            let ctx_flag = MF_STRING
+                | if is_context_menu_enabled() {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            AppendMenuW(
+                menu,
+                ctx_flag,
+                CMD_CONTEXT_MENU,
+                to_wide("Open with Slate (Right-Click Menu)").as_ptr(),
+            );
             r_view
         }
         _ => {
@@ -1235,6 +1400,10 @@ unsafe extern "system" fn wnd_proc(
                 tab_rects: Vec::new(),
                 new_tab_rect: zeroed(),
                 copied_feedback: false,
+                recent_files: load_recent_files(),
+                dragging_tab: None,
+                drag_start_x: 0,
+                drag_moved: false,
             };
 
             DragAcceptFiles(hwnd, 1);
@@ -1404,6 +1573,48 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             with_app(|state| {
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let win_w = rc.right - rc.left;
+
+                if let Some(cur_idx) = state.dragging_tab {
+                    if (x - state.drag_start_x).abs() > state.s(6) {
+                        state.drag_moved = true;
+                    }
+                    if state.drag_moved && cur_idx < state.tab_rects.len() {
+                        let mut target = None;
+                        if cur_idx > 0 {
+                            let prev_rc = &state.tab_rects[cur_idx - 1].0;
+                            let mid = (prev_rc.left + prev_rc.right) / 2;
+                            if x < mid {
+                                target = Some(cur_idx - 1);
+                            }
+                        }
+                        if target.is_none() && cur_idx + 1 < state.tab_rects.len() {
+                            let next_rc = &state.tab_rects[cur_idx + 1].0;
+                            let mid = (next_rc.left + next_rc.right) / 2;
+                            if x > mid {
+                                target = Some(cur_idx + 1);
+                            }
+                        }
+                        if let Some(new_idx) = target {
+                            state.tabs.swap(cur_idx, new_idx);
+                            state.active = new_idx;
+                            state.dragging_tab = Some(new_idx);
+                            state.drag_start_x = x;
+                            recompute_tab_rects(state, win_w);
+                            let tab_rc = RECT {
+                                left: 0,
+                                top: 0,
+                                right: rc.right,
+                                bottom: state.tab_h(),
+                            };
+                            InvalidateRect(hwnd, &tab_rc, 0);
+                        }
+                    }
+                    return;
+                }
+
                 if !state.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1414,9 +1625,7 @@ unsafe extern "system" fn wnd_proc(
                     TrackMouseEvent(&mut tme);
                     state.tracking_mouse = true;
                 }
-                let mut rc: RECT = zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let next = hit_test_ui(state, x, y, rc.right - rc.left);
+                let next = hit_test_ui(state, x, y, win_w);
                 if next != state.hover {
                     state.hover = next;
                     let top_rc = RECT {
@@ -1426,6 +1635,18 @@ unsafe extern "system" fn wnd_proc(
                         bottom: state.top_h(),
                     };
                     InvalidateRect(hwnd, &top_rc, 0);
+                }
+            });
+            0
+        }
+
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            with_app(|state| {
+                if state.dragging_tab.take().is_some() {
+                    state.drag_moved = false;
+                    if msg == WM_LBUTTONUP {
+                        ReleaseCapture();
+                    }
                 }
             });
             0
@@ -1457,7 +1678,13 @@ unsafe extern "system" fn wnd_proc(
                 let mut rc: RECT = zeroed();
                 GetClientRect(hwnd, &mut rc);
                 match hit_test_ui(state, x, y, rc.right - rc.left) {
-                    HitZone::Tab(i) => switch_tab(state, i),
+                    HitZone::Tab(i) => {
+                        switch_tab(state, i);
+                        state.dragging_tab = Some(i);
+                        state.drag_start_x = x;
+                        state.drag_moved = false;
+                        SetCapture(hwnd);
+                    }
                     HitZone::TabClose(i) => {
                         confirm_and_close_tab(state, i);
                     }
@@ -1593,6 +1820,25 @@ unsafe extern "system" fn wnd_proc(
                 CMD_ALPHA_UP => adjust_alpha(state, 15),
                 CMD_ALPHA_DOWN => adjust_alpha(state, -15),
                 CMD_WORD_WRAP => toggle_word_wrap(state),
+                CMD_CONTEXT_MENU => toggle_context_menu(hwnd),
+                CMD_CLEAR_RECENT => {
+                    state.recent_files.clear();
+                    save_recent_files(&state.recent_files);
+                }
+                n if (CMD_RECENT_BASE..CMD_RECENT_BASE + MAX_RECENT).contains(&n) => {
+                    let r_idx = n - CMD_RECENT_BASE;
+                    if let Some(path) = state.recent_files.get(r_idx).cloned() {
+                        if path.exists() {
+                            open_path(state, path);
+                        } else {
+                            state.recent_files.remove(r_idx);
+                            save_recent_files(&state.recent_files);
+                            let msg = to_wide("File no longer exists and was removed from Recent.");
+                            let title = to_wide("Slate");
+                            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), 0x30);
+                        }
+                    }
+                }
                 _ => {}
             });
             0
